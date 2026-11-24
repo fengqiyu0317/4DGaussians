@@ -1,0 +1,11 @@
+.cache/
+__pycache__/
+*.pyc
+*.pyo
+*.so
+*.pt
+*.pth
+*.png
+*.json
+inputs/*.pt
+!inputs/.gitkeep
