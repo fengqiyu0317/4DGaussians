@@ -112,6 +112,17 @@ with helpers.load_entry() as (entry, _):
                 self.assertEqual(factory.call_args.kwargs['fused'], fused)
                 self.assertEqual(factory.call_args.kwargs['kernel_variant'], 'tensor_v7_ca')
 
+    def test_tacker_render_sets_accepts_a_checkpoint_without_a_workload_label(self):
+        with load_entry() as (entry, modules), mock.patch.object(entry, 'render_set') as render_set:
+            scene = modules['scene'].Scene.return_value
+            scene.loaded_iter = 7000
+            entry.render_sets(SimpleNamespace(sh_degree=3, white_background=False, model_path='/model'),
+                              None, 7000, None, True, False, True,
+                              execution_mode='tacker', tacker_profile='deployed.json')
+            render_set.assert_called_once()
+            self.assertEqual(render_set.call_args.args[2], 7000)
+            self.assertIsNone(render_set.call_args.args[-1])
+
     def test_sequence_frame_count_mismatches_fail_and_synchronize(self):
         with load_entry() as (entry, _):
             for count, message in ((1, 'fewer'), (3, 'more')):

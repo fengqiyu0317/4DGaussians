@@ -19,77 +19,6 @@
       "variant_id": "two_stream"
     },
     {
-      "abi_manifest_sha256": "231c90c429321b2673b88ecd09efb40b6aedda7a23f3e061a2bcedec06d44426",
-      "backend_subgroups": [
-        {
-          "name": "pos_deform_l1",
-          "named_barrier_ids": [],
-          "thread_range_inclusive": [
-            256,
-            383
-          ],
-          "threads": 128
-        }
-      ],
-      "capability_requirements": {
-        "compute_capability": [
-          8,
-          6
-        ],
-        "cuda_arch": "sm_86"
-      },
-      "correctness": {
-        "valid": false
-      },
-      "cuda_symbol": "tacker_mix_render_head_v1",
-      "diagnostics": null,
-      "execution_mode": "tacker",
-      "fused_nodes": [
-        "raster.render_leaf",
-        "deformation.pos_deform[1].linear_128x128"
-      ],
-      "pair_key": "raster.render_leaf+deformation.pos_deform[1].linear_128x128",
-      "parallel_nodes": [
-        "deformation.scales_deform",
-        "deformation.rotations_deform",
-        "deformation.opacity_deform",
-        "deformation.shs_deform"
-      ],
-      "performance": null,
-      "persistent_blocks": 7000,
-      "physical_cta_threads": 384,
-      "raster_named_barrier_id": 1,
-      "raster_thread_range_inclusive": [
-        0,
-        255
-      ],
-      "raster_threads": 256,
-      "required_outputs": [
-        "raster.color",
-        "raster.depth",
-        "raster.radii",
-        "deformation.pos_delta"
-      ],
-      "resources": null,
-      "suffix_nodes": [
-        "deformation.pos_deform[2]",
-        "deformation.pos_deform[3]",
-        "deformation.apply_residuals"
-      ],
-      "tensor_contract": {
-        "accumulation_dtype": "float32",
-        "bias_dtype": "float32",
-        "input_dtype": "float16",
-        "output_dtype": "float32",
-        "weight_dtype": "float16"
-      },
-      "tile_shape": [
-        16,
-        16
-      ],
-      "variant_id": "legacy_pos_l1"
-    },
-    {
       "abi_family": "full_deform_mlp_v5",
       "abi_manifest": "abi/tacker_mixed_render_deform_mlp_v5.json",
       "abi_manifest_sha256": "0472fca3de2ff8c6c37a70220a3e751918603203b0367bf321fb67f35c09c531",
@@ -278,7 +207,7 @@
   },
   "manifest_sha256": "2312f295f15d79cb693baccb1c7b00eac36683fc3010023c41712b93912f17d1",
   "note": "Disabled schema-v2 qualification template. Tuning writes a separate hashed winner profile and never enables this file in place.",
-  "profile_sha256": "3083c5bfc5bee5288a31fc3cf5ca61eb31958faf023d6a201d9812cb5ffe9273",
+  "profile_sha256": "93157e9ab47be0b8b489082ef6efc51983eec19a06c838c895f299f96f9a798c",
   "provenance": {
     "input_sha256": {
       "head_abi": "24570aa6e67e8b9b10fa94524fec4dc03a4eb3fdc3bf822af34c2c52ce4937ac",

@@ -837,7 +837,7 @@ tacker_mix_render_deform_mlp_tensor_tail_balanced_v9(
 		// Persistent launches retain ABI-v8's ordinary grid-stride behavior.
 		// The balanced two-pass mapping is used by the default direct launch.
 		if (raster_blocks <= 0 || physical_blocks != raster_blocks ||
-			deform_tiles <= raster_blocks)
+			deform_tiles <= raster_blocks || deform_tiles - raster_blocks >= raster_blocks)
 		{
 			tacker_4dgs::deform_mlp_tensor_tail_gptb_device_v6(
 				shared_deform,
@@ -1030,8 +1030,10 @@ __device__ __forceinline__ void tackerMixedBalancedRasterOptimizedDevice(
 		CudaRasterizer::Tacker::kDeformMlpBarrierIdV1,
 		tacker_4dgs::kDeformThreads);
 
+	// Paired CTAs cover at most two Deform tiles each. Smaller images
+	// can require additional tiles per CTA, handled by the grid-stride loop.
 	if (raster_blocks <= 0 || physical_blocks != raster_blocks ||
-		deform_tiles <= raster_blocks)
+		deform_tiles <= raster_blocks || deform_tiles - raster_blocks >= raster_blocks)
 	{
 		tackerRunBalancedDeform(
 			shared_deform,
@@ -1338,7 +1340,7 @@ tackerMixedBalancedRasterOptimizedDiagnosticDevice(
 
 		const int raster_blocks = raster_grid_x * raster_grid_y;
 		if (raster_blocks <= 0 || physical_blocks != raster_blocks ||
-			deform_tiles <= raster_blocks)
+			deform_tiles <= raster_blocks || deform_tiles - raster_blocks >= raster_blocks)
 		{
 			tackerRunBalancedDeform(
 				shared_deform,

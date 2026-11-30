@@ -626,7 +626,7 @@ class ExtensionApiContractTest(unittest.TestCase):
         extension = source("ext.cpp")
         binding_header = source("rasterize_points.h")
         python_api = source("diff_gaussian_rasterization/__init__.py")
-        pipeline = source("../../gaussian_renderer/tacker_pipeline.py")
+        pipeline = source("../../gaussian_renderer/tacker/legacy/tensor_tail.py")
         for required in (
             "render_prepared_gaussians_with_deform_mlp_tensor_tail_"
             "low_register_overlap",
@@ -648,7 +648,7 @@ class ExtensionApiContractTest(unittest.TestCase):
         extension = source("ext.cpp")
         binding_header = source("rasterize_points.h")
         python_api = source("diff_gaussian_rasterization/__init__.py")
-        pipeline = source("../../gaussian_renderer/tacker_pipeline.py")
+        pipeline = source("../../gaussian_renderer/tacker/legacy/tensor_tail.py")
         for required in (
             "render_prepared_gaussians_with_deform_mlp_tensor_tail_"
             "four_cta_overlap",
@@ -670,7 +670,7 @@ class ExtensionApiContractTest(unittest.TestCase):
         extension = source("ext.cpp")
         binding_header = source("rasterize_points.h")
         python_api = source("diff_gaussian_rasterization/__init__.py")
-        pipeline = source("../../gaussian_renderer/tacker_pipeline.py")
+        pipeline = source("../../gaussian_renderer/tacker/legacy/tensor_tail.py")
         for required in (
             "render_prepared_gaussians_with_deform_mlp_tensor_tail_"
             "balanced_overlap",
@@ -692,7 +692,7 @@ class ExtensionApiContractTest(unittest.TestCase):
         extension = source("ext.cpp")
         binding_header = source("rasterize_points.h")
         python_api = source("diff_gaussian_rasterization/__init__.py")
-        pipeline = source("../../gaussian_renderer/tacker_pipeline.py")
+        pipeline = source("../../gaussian_renderer/tacker/legacy/tensor_tail.py")
         for suffix, abi in (
             ("raster_optimized", "V10"),
             ("raster_fast", "V11"),
@@ -756,7 +756,7 @@ class ExtensionApiContractTest(unittest.TestCase):
         extension = source("ext.cpp")
         binding_header = source("rasterize_points.h")
         python_api = source("diff_gaussian_rasterization/__init__.py")
-        pipeline = source("../../gaussian_renderer/tacker_pipeline.py")
+        pipeline = source("../../gaussian_renderer/tacker/legacy/tensor_tail.py")
         for symbol in (
             "tacker_mix_render_deform_mlp_tensor_tail_"
             "raster_optimized_v10_diagnostic",
@@ -795,7 +795,8 @@ class ExtensionApiContractTest(unittest.TestCase):
         extension = source("ext.cpp")
         binding_header = source("rasterize_points.h")
         python_api = source("diff_gaussian_rasterization/__init__.py")
-        pipeline = source("../../gaussian_renderer/tacker_pipeline.py")
+        pipeline = source("../../gaussian_renderer/tacker/tensor_tail.py")
+        scheduler = source("../../gaussian_renderer/tacker/raster_schedule.py")
         manifest = json.loads(
             source(
                 "abi/"
@@ -841,11 +842,11 @@ class ExtensionApiContractTest(unittest.TestCase):
             "TACKER_EXPERIMENTAL_MIXED_TENSOR_TAIL_V12", pipeline
         )
         self.assertIn(
-            "launch_prepared_raster_prefix", pipeline
+            "launch_prepared_raster_prefix", scheduler
         )
         self.assertLess(
-            pipeline.index("launch_prepared_raster_prefix", pipeline.index("def _enqueue_prepared_mixed")),
-            pipeline.index("wait_event(next_slot.prefix_ready)", pipeline.index("def _enqueue_prepared_mixed")),
+            scheduler.index("launch_prepared_raster_prefix", scheduler.index("def _enqueue_prepared_mixed")),
+            scheduler.index("wait_event(next_slot.prefix_ready)", scheduler.index("def _enqueue_prepared_mixed")),
         )
         self.assertEqual(manifest["abi_version"], 12)
         self.assertEqual(

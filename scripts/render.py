@@ -282,11 +282,8 @@ def render_sets(
     tacker_profile=None,
     workload_name=None,
 ):
-    if execution_mode == "tacker":
-        if tacker_profile is None:
-            raise ValueError("tacker mode requires --tacker-profile")
-        if workload_name is None:
-            raise ValueError("tacker mode requires --workload-name")
+    if execution_mode == "tacker" and tacker_profile is None:
+        raise ValueError("tacker mode requires --tacker-profile")
     with torch.no_grad():
         gaussians = GaussianModel(dataset.sh_degree, hyperparam)
         scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False)

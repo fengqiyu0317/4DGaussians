@@ -81,6 +81,14 @@ class VersionRunnerTests(unittest.TestCase):
         runner.audit_execution(self.renderer(), 'v13', 2)
         runner.audit_execution(self.renderer(), 'gsplat_ca', 2)
 
+    def test_small_v13_frames_may_have_an_empty_raster_prepass(self):
+        renderer = self.renderer()
+        renderer.last_execution_counts.update(raster_prepasses=0, empty_raster_prepasses=1)
+        runner.audit_execution(renderer, 'v13', 2)
+        del renderer.last_execution_counts['empty_raster_prepasses']
+        with self.assertRaisesRegex(RuntimeError, 'Raster prepass'):
+            runner.audit_execution(renderer, 'v13', 2)
+
     def test_fallback_or_missing_graph_cannot_be_reported_as_success(self):
         renderer = self.renderer()
         renderer.last_fallback_reason = 'resource mismatch'

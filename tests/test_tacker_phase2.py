@@ -223,7 +223,7 @@ class GenericTaskTest(unittest.TestCase):
         stream = module._test_torch.cuda.Stream(device="cuda:0")
         prefix_ready = FakeEvent("prefix_ready", log)
 
-        with mock.patch.object(module, "_poc_fre", side_effect=lambda value, _poc: value):
+        with mock.patch.object(module.layers.legacy.heads_v1_v2, "_poc_fre", side_effect=lambda value, _poc: value):
             task = module.prepare_fusion_task(
                 context, pc, stream, variant, prefix_ready=prefix_ready
             )
@@ -255,7 +255,7 @@ class GenericTaskTest(unittest.TestCase):
         pc, context, _network = self._model_and_context(module, ("shs",), [])
         candidate = module.first_linear_candidate_contract("shs", ["shs"])
         stream = module._test_torch.cuda.Stream(device="cuda:0")
-        with mock.patch.object(module, "_poc_fre", side_effect=lambda value, _poc: value):
+        with mock.patch.object(module.layers.legacy.heads_v1_v2, "_poc_fre", side_effect=lambda value, _poc: value):
             task = module.prepare_fusion_task(
                 context,
                 pc,
@@ -364,7 +364,7 @@ class RuntimeGateAndOrderingTest(unittest.TestCase):
             capabilities = deepcopy(module._test_capabilities)
             capabilities[field] = replacement
             with self.subTest(capability=field), mock.patch.object(
-                module, "_query_rasterizer_capabilities", return_value=capabilities
+                module.layers.support, "_query_rasterizer_capabilities", return_value=capabilities
             ):
                 self.assertIn(
                     message,
@@ -395,7 +395,7 @@ class RuntimeGateAndOrderingTest(unittest.TestCase):
         cases.append((unsupported, "not launch-supported"))
         for resources, message in cases:
             with self.subTest(resource=message), mock.patch.object(
-                module,
+                module.layers.support,
                 "_query_rasterizer_variant_resources",
                 return_value=resources,
             ):
@@ -443,7 +443,7 @@ class RuntimeGateAndOrderingTest(unittest.TestCase):
         zero_occupancy["active_blocks_per_multiprocessor"] = 0
         zero_occupancy["occupancy"] = 0.0
         with mock.patch.object(
-            module,
+            module.layers.support,
             "_query_rasterizer_variant_resources",
             return_value=zero_occupancy,
         ):
@@ -520,15 +520,13 @@ class RuntimeGateAndOrderingTest(unittest.TestCase):
             tensor = FakeTensor(name="solo" + context.viewpoint_camera)
             return RenderResult(tensor, tensor, FakeTensor(1), FakeTensor(1), tensor)
 
-        with mock.patch.object(module, "tacker_support_reason", return_value=None), mock.patch.object(
-            module, "_view_profile_reason", return_value=None
+        with mock.patch.object(module.layers.scheduler, "tacker_support_reason", return_value=None), mock.patch.object(
+            module.layers.legacy.heads_v1_v2, "_cache_head_parameters", return_value=((FakeTensor(),), (FakeTensor(),))
         ), mock.patch.object(
-            module, "_cache_head_parameters", return_value=((FakeTensor(),), (FakeTensor(),))
+            module.layers.deformation_schedule, "prepare_render_context", side_effect=prepare_context
         ), mock.patch.object(
-            module, "prepare_render_context", side_effect=prepare_context
-        ), mock.patch.object(
-            module, "deform_for_render", side_effect=full_deform
-        ), mock.patch.object(module, "rasterize_state", side_effect=solo):
+            module.layers.deformation_schedule, "deform_for_render", side_effect=full_deform
+        ), mock.patch.object(module.layers.legacy.scheduler, "rasterize_state", side_effect=solo):
             renderer = module.TackerRenderer(
                 pc,
                 pipe,
@@ -615,11 +613,9 @@ class RuntimeGateAndOrderingTest(unittest.TestCase):
         )
 
         with mock.patch.object(
-            module, "tacker_support_reason", return_value=None
+            module.layers.scheduler, "tacker_support_reason", return_value=None
         ), mock.patch.object(
-            module, "_view_profile_reason", return_value=None
-        ), mock.patch.object(
-            module,
+            module.layers.legacy.heads_v1_v2,
             "_cache_head_parameters",
             return_value=((FakeTensor(),), (FakeTensor(),)),
         ):
@@ -722,13 +718,11 @@ class RuntimeGateAndOrderingTest(unittest.TestCase):
 
         tensor = FakeTensor()
         state = GaussianRenderState(tensor, tensor, tensor, tensor, tensor)
-        with mock.patch.object(module, "tacker_support_reason", return_value=None), mock.patch.object(
-            module, "_view_profile_reason", return_value=None
+        with mock.patch.object(module.layers.scheduler, "tacker_support_reason", return_value=None), mock.patch.object(
+            module.layers.legacy.heads_v1_v2, "_cache_head_parameters", return_value=((FakeTensor(),), (FakeTensor(),))
         ), mock.patch.object(
-            module, "_cache_head_parameters", return_value=((FakeTensor(),), (FakeTensor(),))
-        ), mock.patch.object(
-            module, "prepare_render_context", side_effect=lambda view, *_a, **_k: Context(view)
-        ), mock.patch.object(module, "deform_for_render", return_value=state):
+            module.layers.deformation_schedule, "prepare_render_context", side_effect=lambda view, *_a, **_k: Context(view)
+        ), mock.patch.object(module.layers.deformation_schedule, "deform_for_render", return_value=state):
             renderer = module.TackerRenderer(
                 pc,
                 pipe,

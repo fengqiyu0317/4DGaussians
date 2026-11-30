@@ -17,11 +17,13 @@ from gsplat_mixed_ext import (
 
 from . import (RenderResult, _record_context_stream, prepare_render_context,
                deform_for_render)
-from .tacker_pipeline import (
-    _HexPlaneCudaGraphSlot, _cache_full_mlp_parameters, finish_full_mlp_task,
-    fusion_variant_from_candidate, load_tacker_profile,
-    prepare_full_mlp_graph_task, tacker_support_reason,
+from .tacker.full_mlp import (
+    _cache_full_mlp_parameters, finish_full_mlp_task, prepare_full_mlp_graph_task,
 )
+from .tacker.hexplane_graph import _HexPlaneCudaGraphSlot
+from .tacker.profiles import load_tacker_profile, validate_profile_workload
+from .tacker.registry import fusion_variant_from_candidate
+from .tacker.support import tacker_support_reason
 
 
 @dataclass
@@ -111,10 +113,14 @@ class GsplatMixedRenderer:
         admission_pipe = copy(pipe)
         admission_pipe.raster_backend = "diff_gaussian"
         reason = tacker_support_reason(pc, admission_pipe, self.parent_profile,
-                                       cam_type=cam_type, workload_name=workload_name,
-                                       iteration=iteration, qualification_mode=True)
+                                       cam_type=cam_type, qualification_mode=True)
         if reason is not None:
             raise RuntimeError("parent Graph workload qualification failed: " + reason)
+        try:
+            validate_profile_workload(self.parent_profile, workload_name=workload_name,
+                                      iteration=iteration, gaussian_count=pc.get_xyz.shape[0])
+        except ValueError as error:
+            raise RuntimeError("parent Graph workload qualification failed: " + str(error)) from error
         self.variant = fusion_variant_from_candidate(candidate)
         self.pc, self.pipe, self.background = pc, pipe, background
         self.cam_type = cam_type

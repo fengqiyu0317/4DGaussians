@@ -14,18 +14,35 @@ gsplat 入口不启用普通路线的 Raster prepass 或 fused feature reduction
 
 | 目录 / 文件 | 内容 |
 | --- | --- |
-| `gaussian_renderer/tacker_pipeline.py` | 普通路线、Graph、双槽调度与准入 |
+| `gaussian_renderer/tacker_pipeline.py` | Tacker 公共导入入口，保留原有渲染器、配置和版本接口 |
+| `gaussian_renderer/tacker/full_mlp.py`、`hexplane_graph.py` | v13 和 gsplat 共用的 MLP 权重缓存、形变任务、残差处理和 HexPlane CUDA Graph 槽 |
+| `gaussian_renderer/tacker/mlp_contracts.py` | 两条路线共用的完整 MLP 候选配置，以及 Graph 配置的校验 |
+| `gaussian_renderer/tacker/overlap_v13.py`、`tensor_tail.py` | 普通 v13 的 Raster prepass、与形变重叠执行的调度和原生 ABI-v12 混合内核调用 |
+| `gaussian_renderer/tacker/legacy/` | v1–v4 输出头实验、v5 eager 执行、早期版本的逐帧调度、v6–v11 内核选择及子组诊断、schema-v1 配置校验 |
+| `gaussian_renderer/tacker/scheduler.py` | 双槽逐帧主循环、首末帧处理与双流回退 |
+| `gaussian_renderer/tacker/deformation_schedule.py`、`raster_schedule.py` | 提交整帧形变、Graph 或 eager 形变前缀及后缀，安排 Raster prepare、prepass、mixed 和末帧光栅化 |
+| `gaussian_renderer/tacker/cuda_resources.py` | CUDA 流、事件、帧槽和 Green Contexts 的创建、同步与释放 |
+| `gaussian_renderer/tacker/schedule_diagnostics.py` | CUDA 时间线、阶段重叠时长、JSONL 输出与执行次数校验 |
+| `gaussian_renderer/tacker/registry.py`、`profiles.py`、`support.py` | 按候选配置选择版本、验证 profile、检查模型与设备。公共约定在 `contracts.py`，离线性能证据校验在 `selection.py`，共享张量与输出处理在 `tasks.py` |
 | `gaussian_renderer/gsplat_backend.py`, `gsplat_mixed.py` | gsplat 接口与融合调度 |
 | `scene/`, `arguments/`, `utils/` | 场景、模型、配置和公共工具 |
 | `tacker_ext/` | MLP、HexPlane、头文件、Python 绑定及构建 |
 | `submodules/depth-diff-gaussian-rasterization/` | 已纳入主仓库的光栅化及 mixed CUDA 源码 |
 | `submodules/simple-knn/` | 已纳入主仓库的近邻扩展 |
 | `gsplat_mixed_ext/` | gsplat mixed kernel、JIT 构建及核心测试使用的对照实现 |
-| `profiles/` | 两份原始 disabled Graph qualification 配置 |
+| `profiles/` | sm86、sm87 的 Graph qualification 配置 |
 | `scripts/render_versions.py` | 两版共用的可移植图像导出入口 |
 | `scripts/render.py` | 通用场景的串行／双流渲染及图片、视频导出 |
 | `scripts/build_inference_extensions.sh` | 两种设备架构的扩展构建入口 |
 | `tests/run_core_tests.py` | 明确选择核心测试，避免运行本地留存的旧实验测试 |
+
+两份现行配置都包含 `serial`、`two_stream` 和 `full_mlp_overlap_graph_pb0`，
+推理时选中 `full_mlp_overlap_graph_pb0`。旧实验配置中的位置头候选
+`legacy_pos_l1` 由 `tacker/legacy/heads_v1_v2.py` 校验和执行。
+
+复现实验时，源码快照应同时包含 `gaussian_renderer/tacker_pipeline.py` 和整个
+`gaussian_renderer/tacker/`。旧实验脚本里只针对 `tacker_pipeline.py` 记录的
+SHA-256，在拆分后的工作区只覆盖导入入口。
 
 本文介绍现成数据与 checkpoint 的两版推理；训练和必要的数据准备工具已恢复，
 使用方法见[训练指南](TRAINING.md)。benchmark、实验协议与启动器、NCU 分析和
@@ -83,11 +100,16 @@ MODEL/
 | `profiles/flame_steak_sm86.qualification.json` | NVIDIA RTX A6000 / sm_86 |
 
 两份配置都绑定 `flame_steak`、iteration 14000、111525 个高斯、1352×1014、
-`full_mlp_overlap_graph_pb0`。配置保留原始字节/哈希与资源约束，始终 disabled，
-仅用于显式 qualification 执行。它们是必需的运行配置，不是性能结果归档。
-模型数量、图像分辨率、GPU 名称/架构或重新编译后的资源不匹配时会报错；
-不要为了启动而手改哈希、开启 deployment 或移除检查。其他场景/设备需要
-重新生成和验证其自己的 qualification；本精简版不包含实验配置生成与准入工具。
+`full_mlp_overlap_graph_pb0`。配置保留原有资源约束，`deployment.enabled` 为
+`false`，仅用于显式 qualification 执行。移除旧候选后已重新计算配置哈希。
+v13 导出图像时按每帧相机的实际宽高执行，`execution.json` 的
+`view_resolutions` 按输出顺序记录尺寸。原生 Tacker 普通渲染允许场景名、checkpoint
+迭代数和高斯点数与 profile 中的测量记录不同。使用这份 profile 做性能或画质对比时，
+实验入口会核对这三项，并逐帧核对分辨率。使用旧版光栅化扩展渲染小图时，
+如果提示 `rebuild the rasterizer extension`，请用当前源码重新构建光栅化扩展，
+以支持一个 Raster CTA 处理两个以上 Deform tile。GPU 名称/架构或重新编译后的资源不匹配时仍会触发兼容性检查；
+不要为了启动而手改哈希、开启 deployment 或移除检查。要报告其他场景或设备的
+qualification 结果，需要针对该条件重新验证；本精简版不包含实验配置生成与准入工具。
 旧的 `tacker_profiles/raster_head_sm86.json` 已取消 Git 跟踪并保留在原工作区，
 运行代码不再自动读取它。`load_tacker_profile()` 必须显式传入配置路径或
 `profile_override`；两者均缺失时会报告错误。直接使用底层 `TackerRenderer`

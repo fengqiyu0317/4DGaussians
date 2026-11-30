@@ -3,6 +3,7 @@
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
 import types
 import unittest
@@ -139,6 +140,57 @@ def _model_and_context(module, log):
 
 
 class CandidateContractTest(unittest.TestCase):
+    def test_prepared_kernel_dispatch_preserves_abi_priority_and_arguments(self):
+        module = _load_module()
+        task = mock.Mock()
+        task.deform_features.shape = (32, 32)
+        prepared = object()
+        pack = mock.Mock(return_value=object())
+        head = types.SimpleNamespace(pack_deform_tail_weights_v3=pack)
+        prefix = "render_prepared_with_deform_mlp_"
+        methods = (
+            "overlap",
+            "tensor_tail_overlap",
+            "tensor_tail_low_register_overlap",
+            "tensor_tail_four_cta_overlap",
+            "tensor_tail_balanced_overlap",
+            "tensor_tail_raster_optimized_overlap",
+            "tensor_tail_raster_fast_overlap",
+            "tensor_tail_split_raster_overlap",
+        )
+        with mock.patch.dict("sys.modules", {"tacker_4dgs_head": head}):
+            for version, suffix in enumerate(methods, start=5):
+                # The highest enabled version wins. With no flag, use ABI-v5.
+                flags = {
+                    f"TACKER_EXPERIMENTAL_MIXED_TENSOR_TAIL_V{v}": "1"
+                    for v in range(6, version + 1)
+                }
+                launch = mock.Mock()
+                settings = types.SimpleNamespace(image_width=32, image_height=32)
+                rasterizer = types.SimpleNamespace(raster_settings=settings, **{prefix + suffix: launch})
+                context = types.SimpleNamespace(rasterizer=rasterizer)
+                pack.reset_mock()
+                with self.subTest(abi=version), mock.patch.dict(os.environ, flags, clear=True):
+                    result = module._forward_prepared_with_deform_mlp(
+                        context, prepared, task, persistent_blocks=4, raster_start=7
+                    )
+                    self.assertIs(result, launch.return_value)
+                    expected = dict(
+                        prepared=prepared, deform_features=task.deform_features,
+                        backbone_weight=task.backbone_weight, backbone_bias=task.backbone_bias,
+                        first_weights=task.full_first_weights, first_biases=task.full_first_biases,
+                        tail_biases=task.full_tail_biases, persistent_blocks=4,
+                    )
+                    if version == 5:
+                        pack.assert_not_called()
+                        expected["tail_weights"] = task.full_tail_weights
+                    else:
+                        pack.assert_called_once_with(task.full_tail_weights)
+                        expected["packed_tail_weights"] = pack.return_value
+                    if version == 12:
+                        expected["raster_start"] = 7
+                    launch.assert_called_once_with(**expected)
+
     def test_contract_registry_and_frozen_manifests(self):
         module = _load_module()
         profile, candidate = _full_profile(module)
@@ -252,7 +304,7 @@ class CandidateContractTest(unittest.TestCase):
         prepared_raster = types.SimpleNamespace(
             radii=types.SimpleNamespace(numel=lambda: 111525)
         )
-        real_get = module.os.environ.get
+        real_get = os.environ.get
 
         def without_split_override(name, default=None):
             if name in {
@@ -263,7 +315,7 @@ class CandidateContractTest(unittest.TestCase):
             return real_get(name, default)
 
         with mock.patch.object(
-            module.os.environ,
+            os.environ,
             "get",
             side_effect=without_split_override,
         ):
@@ -280,6 +332,28 @@ class CandidateContractTest(unittest.TestCase):
         self.assertEqual(raster_blocks - split_tile, 3486)
         self.assertEqual(2 * (raster_blocks - split_tile), deform_tiles + 1)
 
+    def test_v12_small_raster_starts_mixed_at_tile_zero(self):
+        module = _load_module()
+        prepared = types.SimpleNamespace(radii=types.SimpleNamespace(numel=lambda: 111525))
+        with mock.patch.dict(os.environ, {}, clear=True):
+            for width, height in ((800, 800), (676, 507), (1, 1)):
+                with self.subTest(width=width, height=height):
+                    settings = types.SimpleNamespace(image_width=width, image_height=height)
+                    context = types.SimpleNamespace(rasterizer=types.SimpleNamespace(raster_settings=settings))
+                    self.assertEqual(module._split_raster_v12_tile(context, prepared, 111525), 0)
+
+    def test_old_rasterizer_cannot_run_undersized_two_pass_grid(self):
+        module = _load_module()
+        settings = types.SimpleNamespace(image_width=32, image_height=32)
+        rasterizer = mock.Mock(raster_settings=settings)
+        context = types.SimpleNamespace(rasterizer=rasterizer)
+        prepared = types.SimpleNamespace(radii=types.SimpleNamespace(numel=lambda: 4))
+        task = types.SimpleNamespace(deform_features=FakeTensor(shape=(161, 32)))
+        with mock.patch.dict(os.environ, {"TACKER_EXPERIMENTAL_MIXED_TENSOR_TAIL_V12": "1"}):
+            with self.assertRaisesRegex(RuntimeError, "rebuild the rasterizer"):
+                module._forward_prepared_with_deform_mlp(context, prepared, task, 0, raster_start=0)
+            rasterizer.render_prepared_with_deform_mlp_tensor_tail_split_raster_overlap.assert_not_called()
+
     def test_deform_then_raster_profile_schedule_is_an_opt_in_boundary(self):
         module = _load_module()
         log = []
@@ -288,7 +362,7 @@ class CandidateContractTest(unittest.TestCase):
             split_profile_prefix_end=FakeEvent("deform_end", log)
         )
         schedule = {"TACKER_PROFILE_MIXED_PIPELINE_SCHEDULE": "both"}
-        with mock.patch.dict(module.os.environ, schedule, clear=False):
+        with mock.patch.dict(os.environ, schedule, clear=False):
             renderer._isolate_profile_deform_side(slot)
         self.assertEqual(log, [])
 
@@ -296,9 +370,9 @@ class CandidateContractTest(unittest.TestCase):
             "deform_then_raster"
         )
         with mock.patch.dict(
-            module.os.environ, schedule, clear=False
+            os.environ, schedule, clear=False
         ), mock.patch.object(
-            module,
+            module.layers.schedule_diagnostics,
             "_mixed_pipeline_profile_path",
             return_value="timeline.jsonl",
         ):
@@ -444,7 +518,7 @@ class RuntimeAndSchedulerTest(unittest.TestCase):
         profile, candidate = _full_profile(module)
         capabilities = self._capabilities(module, candidate)
         resources = self._runtime_resources(module)
-        module.GaussianRasterizer.forward_with_deform_mlp = lambda self: None
+        module.layers.support.GaussianRasterizer.forward_with_deform_mlp = lambda self: None
         common = dict(
             stage="fine",
             cam_type="dynerf",
@@ -453,9 +527,9 @@ class RuntimeAndSchedulerTest(unittest.TestCase):
             qualification_mode=True,
         )
         with mock.patch.object(
-            module, "_query_rasterizer_capabilities", return_value=capabilities
+            module.layers.support, "_query_rasterizer_capabilities", return_value=capabilities
         ), mock.patch.object(
-            module, "_query_rasterizer_variant_resources", return_value=resources
+            module.layers.support, "_query_rasterizer_variant_resources", return_value=resources
         ):
             self.assertIsNone(
                 module.tacker_support_reason(pc, pipe, profile, **common)
@@ -469,7 +543,7 @@ class RuntimeAndSchedulerTest(unittest.TestCase):
             bad = deepcopy(capabilities)
             bad["mixed_deform_mlp_manifest_sha256"] = "f" * 64
             with mock.patch.object(
-                module, "_query_rasterizer_capabilities", return_value=bad
+                module.layers.support, "_query_rasterizer_capabilities", return_value=bad
             ):
                 self.assertIn(
                     "mixed_deform_mlp_manifest_sha256",
@@ -485,8 +559,8 @@ class RuntimeAndSchedulerTest(unittest.TestCase):
         )
         profile, _candidate = _full_profile(module)
         with mock.patch.object(
-            module, "tacker_support_reason", return_value=None
-        ), mock.patch.object(module, "_view_profile_reason", return_value=None):
+            module.layers.scheduler, "tacker_support_reason", return_value=None
+        ):
             for frame_count in (1, 2, 5):
                 renderer = module.TackerRenderer(
                     pc,
@@ -589,6 +663,29 @@ class RuntimeAndSchedulerTest(unittest.TestCase):
         self.assertLess(prepare, wait_prefix)
         self.assertLess(wait_prefix, launch)
 
+    def test_zero_tile_prepass_submits_only_the_mixed_range(self):
+        module = _load_module(available=True)
+        stream = module._test_torch.cuda.current_stream()
+        event = module._test_torch.cuda.Event
+        current = module._TackerSlot(event(), event(), event(), event())
+        following = module._TackerSlot(event(), event(), event(), event(), task=mock.Mock())
+        renderer = object.__new__(module.TackerRenderer)
+        renderer._green_contexts = None
+        renderer.raster_stream = stream
+        renderer._last_execution_counts = {"raster_prepasses": 0}
+        renderer.partition = mock.Mock()
+        renderer.partition.split_raster_tile.return_value = 0
+        renderer.partition.result_from_mixed.return_value = (mock.Mock(), ())
+
+        renderer._enqueue_prepared_mixed(current, following)
+
+        renderer.partition.launch_prepared_raster_prefix.assert_not_called()
+        renderer.partition.launch_prepared_mixed.assert_called_once_with(
+            current.context, current.prepared_raster, following.task, raster_start=0
+        )
+        self.assertEqual(renderer._last_execution_counts, {"raster_prepasses": 0, "empty_raster_prepasses": 1})
+        self.assertTrue(current.has_raster_done)
+
     def test_graph_prefix_capture_is_owned_and_reused_by_each_slot(self):
         module = _load_module(available=True, grad_enabled=False)
         log = module._test_log
@@ -660,26 +757,26 @@ class RuntimeAndSchedulerTest(unittest.TestCase):
 class RasterHexPlaneExperimentTest(unittest.TestCase):
     def test_mixed_plane_count_defaults_to_all_and_is_bounded(self):
         module = _load_module()
-        with mock.patch.dict(module.os.environ, {}, clear=True):
+        with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(module._raster_hexplane_mixed_planes(), 12)
         for value in ("1", "3", "6", "9", "12"):
-            with mock.patch.dict(module.os.environ, {
+            with mock.patch.dict(os.environ, {
                 "TACKER_RASTER_HEXPLANE_MIXED_PLANES": value,
             }, clear=True):
                 self.assertEqual(module._raster_hexplane_mixed_planes(), int(value))
         for value in ("0", "13", "abc", "6.5"):
-            with mock.patch.dict(module.os.environ, {
+            with mock.patch.dict(os.environ, {
                 "TACKER_RASTER_HEXPLANE_MIXED_PLANES": value,
             }, clear=True), self.assertRaises(ValueError):
                 module._raster_hexplane_mixed_planes()
 
     def test_mode_is_opt_in_and_rejects_invalid_ratios(self):
         module = _load_module()
-        with mock.patch.dict(module.os.environ, {}, clear=True):
+        with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(module._raster_hexplane_experiment(), (None, 17))
         for mode, ratio in (("unknown", "17"), ("fused", "0"),
                             ("separate", "2147483648"), ("fused", "abc")):
-            with mock.patch.dict(module.os.environ, {
+            with mock.patch.dict(os.environ, {
                 "TACKER_EXPERIMENTAL_RASTER_HEXPLANE": mode,
                 "TACKER_RASTER_HEXPLANE_TASKS_PER_CTA": ratio,
             }, clear=True), self.assertRaises(ValueError):
@@ -688,13 +785,13 @@ class RasterHexPlaneExperimentTest(unittest.TestCase):
     def test_batched_and_block_fused_require_complete_single_task_domains(self):
         module = _load_module()
         for mode in ("batched", "block_fused"):
-            with mock.patch.dict(module.os.environ, {
+            with mock.patch.dict(os.environ, {
                 "TACKER_EXPERIMENTAL_RASTER_HEXPLANE": mode,
             }, clear=True):
                 self.assertEqual(module._raster_hexplane_experiment(), (mode, 1))
             for extra in ({"TACKER_RASTER_HEXPLANE_TASKS_PER_CTA": "17"},
                           {"TACKER_RASTER_HEXPLANE_MIXED_PLANES": "6"}):
-                with mock.patch.dict(module.os.environ, {
+                with mock.patch.dict(os.environ, {
                     "TACKER_EXPERIMENTAL_RASTER_HEXPLANE": mode, **extra,
                 }, clear=True), self.assertRaises(ValueError):
                     module._raster_hexplane_experiment()
@@ -786,7 +883,7 @@ class RasterHexPlaneExperimentTest(unittest.TestCase):
         renderer._closed = False
         renderer._green_config = None
         renderer.qualification_mode = False
-        with mock.patch.dict(module.os.environ, {
+        with mock.patch.dict(os.environ, {
             "TACKER_EXPERIMENTAL_RASTER_HEXPLANE": "fused",
         }, clear=True), self.assertRaisesRegex(RuntimeError, "qualification mode"):
             renderer._ensure_cuda_resources()

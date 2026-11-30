@@ -7,8 +7,10 @@ Python MLP layer.
 """
 
 import math
+import os
 import types
 import unittest
+from unittest.mock import patch
 
 try:
     import torch
@@ -385,6 +387,31 @@ class FullMlpPartitionCudaTest(unittest.TestCase):
             head = getattr(network, tacker_pipeline.HEAD_MODULES[head_name])
             self.assertEqual(head[1].forward_calls, 0)
             self.assertEqual(head[3].forward_calls, 0)
+
+    def test_v12_small_image_covers_all_deform_tiles(self):
+        # 32x32 gives four Raster tiles. Eleven Deform tiles cannot fit in two
+        # passes per CTA when the mixed kernel starts at Raster tile zero.
+        pc, _, raw = _make_model(161)
+        context, state = _make_visible_raster_context()
+        variant = tacker_pipeline.FusionVariant(
+            variant_id="small_raster_v12", selected_heads=tacker_pipeline.HEAD_ORDER,
+            worker_groups=1, persistent_blocks=0, abi_version=5,
+            cuda_symbol="tacker_mix_render_deform_mlp_v5", physical_cta_threads=384,
+            backend=tacker_pipeline.FULL_MLP_BACKEND, family=tacker_pipeline.FULL_MLP_ABI_FAMILY,
+        )
+        overlap = tacker_pipeline.FullMlpOverlapPartition(variant)
+        with torch.no_grad(), patch.dict(os.environ, {"TACKER_EXPERIMENTAL_MIXED_TENSOR_TAIL_V12": "1"}):
+            cached = overlap.cache_parameters(pc)
+            task = overlap.prepare(_make_deform_context(raw), pc, torch.cuda.current_stream(), cached, None)
+            # Two persistent CTAs already used grid-stride iteration on the old binary.
+            prepared = overlap.prepare_raster(context, state)
+            expected = tacker_pipeline._forward_prepared_with_deform_mlp(
+                context, prepared, task, persistent_blocks=2, raster_start=0
+            )
+            prepared = overlap.prepare_raster(context, state)
+            actual = overlap.launch_prepared_mixed(context, prepared, task, raster_start=0)
+            for result, reference in zip((*actual[:3], *actual[3]), (*expected[:3], *expected[3])):
+                torch.testing.assert_close(result, reference, atol=0, rtol=0)
 
     def test_prepared_overlap_matches_legacy_v5_and_solo_raster(self):
         rows = 33

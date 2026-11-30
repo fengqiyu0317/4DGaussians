@@ -104,8 +104,9 @@ def audit_execution(renderer, variant, count):
     if variant == 'v13':
         if not renderer.last_used_tacker or not renderer.last_qualification_mode:
             raise RuntimeError('physical Tacker qualification path was not used')
-        if counts.get('raster_prepasses') != count - 1:
-            raise RuntimeError('v12 Raster prepass was not executed')
+        empty = counts.get('empty_raster_prepasses', 0)
+        if not 0 <= empty <= count - 1 or counts.get('raster_prepasses') != count - 1 - empty:
+            raise RuntimeError('v12 Raster prepass count does not match the frame sequence')
         if (not renderer.slots or
                 sum(slot.hexplane_graph is not None for slot in renderer.slots) < min(count - 1, 2)):
             raise RuntimeError('HexPlane Graph slots were not populated')
@@ -159,9 +160,6 @@ def run(plan):
         if len(cameras) < plan['frames']:
             raise ValueError('requested more test views than the dataset contains')
         views = [cameras[index] for index in range(plan['frames'])]
-        for view in views:
-            if [view.image_width, view.image_height] != profile['manifest']['resolution']:
-                raise ValueError('view resolution does not match the qualification profile')
         bg = torch.tensor([1, 1, 1] if options.white_background else [0, 0, 0],
                           dtype=torch.float32, device='cuda')
         common = dict(workload_name=profile['manifest']['workload'],
@@ -173,6 +171,8 @@ def run(plan):
                 raise RuntimeError(renderer.fallback_reason)
         else:
             from gaussian_renderer.gsplat_mixed import GsplatMixedRenderer
+            from gaussian_renderer.tacker.profiles import validate_profile_view_resolutions
+            validate_profile_view_resolutions(views, profile)
             renderer = GsplatMixedRenderer(pc, pipeline, bg, plan['profile'],
                                           kernel_variant='tensor_v7_ca', physical_blocks=0,
                                           fused=True, candidate_pairing=True, **common)
@@ -195,6 +195,7 @@ def run(plan):
             if close:
                 close()
         metadata = dict(plan, completed=True, execution_counts=counts,
+                        view_resolutions=[[v.image_width, v.image_height] for v in views],
                         torch_version=torch.__version__, cuda_version=torch.version.cuda,
                         gpu=torch.cuda.get_device_name(0),
                         timing_scope='image export only; not a throughput benchmark')
