@@ -3,14 +3,7 @@
 from dataclasses import dataclass, fields
 
 from .. import GaussianRenderState, RenderResult
-from .contracts import FIRST_LINEAR_ABI_FAMILY, FIRST_LINEAR_BACKEND, HEAD_OUTPUT_WIDTHS
-
-
-class Partition:
-    """Hold the selected variant for a scheduler partition."""
-
-    def __init__(self, variant):
-        self.variant = variant
+from .contracts import HEAD_ORDER, HEAD_OUTPUT_WIDTHS
 
 
 def _record_tensor_stream(value, stream):
@@ -31,9 +24,7 @@ class FusionVariant:
     abi_version: int
     cuda_symbol: str
     physical_cta_threads: int
-    legacy_pos_l1: bool = False
-    backend: str = FIRST_LINEAR_BACKEND
-    family: str = FIRST_LINEAR_ABI_FAMILY
+    family: str
 
 
 def _record_stream_tree(value, stream):
@@ -49,73 +40,27 @@ def _record_stream_tree(value, stream):
 
 
 @dataclass
-class FusionTask:
-    """Candidate-owned prefix, parallel values, and physical output storage."""
+class FullMlpTask:
+    """Tensors consumed by the Graph prefix, mixed leaf and residual update."""
 
-    context: object
-    variant: object
     point_emb: object
     scales_emb: object
     rotations_emb: object
     opacity_emb: object
     shs_emb: object
-    hidden: object
     mask: object
-    head_inputs: object
-    head_weights: object
-    head_biases: object
-    parallel_outputs: object
     prefix_ready: object
-    skipped_python_nodes: object
-    executed_python_nodes: object
-    mixed_outputs: object = None
-    # Compatibility fields for the read-only v1 profile and its tests.
-    head_input: object = None
-    head_weight: object = None
-    head_bias: object = None
-    head_output: object = None
-    scale_delta: object = None
-    rotation_delta: object = None
-    opacity_delta: object = None
-    shs_delta: object = None
-    shared_head_input: object = None
-    packed_head_weights: object = None
-    packed_head_biases: object = None
-    packed_head_outputs: object = None
-    whole_head_inputs: object = None
-    whole_first_weights: object = None
-    whole_first_biases: object = None
-    whole_tail_weights: object = None
-    whole_tail_biases: object = None
-    whole_head_outputs: object = None
-    output_widths: object = None
-    deform_features: object = None
-    backbone_weight: object = None
-    backbone_bias: object = None
-    full_first_weights: object = None
-    full_first_biases: object = None
-    full_tail_weights: object = None
-    full_tail_biases: object = None
-    full_mlp_outputs: object = None
+    deform_features: object
+    backbone_weight: object
+    backbone_bias: object
+    full_first_weights: object
+    full_first_biases: object
+    full_tail_weights: object
+    full_tail_biases: object
 
     def record_stream(self, stream):
         for field in fields(self):
             _record_stream_tree(getattr(self, field.name), stream)
-
-    def assert_selected_nodes_not_executed_by_python(self):
-        duplicate = sorted(
-            set(self.skipped_python_nodes).intersection(self.executed_python_nodes)
-        )
-        if duplicate:
-            raise RuntimeError(
-                "selected fusion nodes were executed twice: {}".format(
-                    ", ".join(duplicate)
-                )
-            )
-
-
-# Source compatibility for callers that imported the Phase-1 task name.
-PosHeadTask = FusionTask
 
 
 def _batch_quaternion_multiply(left, right):
@@ -124,25 +69,20 @@ def _batch_quaternion_multiply(left, right):
     return batch_quaternion_multiply(left, right)
 
 
-def _normalise_head_outputs(task, head_outputs):
+def _normalise_head_outputs(head_outputs):
     if isinstance(head_outputs, dict):
-        if set(head_outputs) != set(task.variant.selected_heads):
+        if set(head_outputs) != set(HEAD_ORDER):
             raise ValueError("mixed head output names do not match selected heads")
-        return {name: head_outputs[name] for name in task.variant.selected_heads}
-    if len(task.variant.selected_heads) == 1 and not isinstance(
-        head_outputs, (list, tuple)
-    ):
-        values = (head_outputs,)
-    else:
-        if not isinstance(head_outputs, (list, tuple)):
-            raise TypeError("mixed head outputs must be a sequence")
-        values = tuple(head_outputs)
-    if len(values) != len(task.variant.selected_heads):
+        return {name: head_outputs[name] for name in HEAD_ORDER}
+    if not isinstance(head_outputs, (list, tuple)):
+        raise TypeError("mixed head outputs must be a sequence")
+    values = tuple(head_outputs)
+    if len(values) != len(HEAD_ORDER):
         raise ValueError("mixed head output count does not match selected heads")
-    return dict(zip(task.variant.selected_heads, values))
+    return dict(zip(HEAD_ORDER, values))
 
 
-def _validate_head_output(task, head_name, value, output_width=128):
+def _validate_head_output(task, head_name, value, output_width):
     dtype = getattr(value, "dtype", None)
     if dtype is not None and str(dtype) not in (
         "float32",
@@ -157,17 +97,14 @@ def _validate_head_output(task, head_name, value, output_width=128):
                 head_name, output_width
             )
         )
-    row_reference = task.hidden
-    if row_reference is None:
-        row_reference = getattr(task, "deform_features", None)
-    hidden_shape = tuple(getattr(row_reference, "shape", ()))
+    hidden_shape = tuple(getattr(task.deform_features, "shape", ()))
     if shape and hidden_shape and shape[0] != hidden_shape[0]:
         raise ValueError("mixed head output row count changed")
 
 
 def _normalise_whole_head_outputs(task, head_outputs):
-    outputs = _normalise_head_outputs(task, head_outputs)
-    for head_name in task.variant.selected_heads:
+    outputs = _normalise_head_outputs(head_outputs)
+    for head_name in HEAD_ORDER:
         _validate_head_output(
             task, head_name, outputs[head_name], HEAD_OUTPUT_WIDTHS[head_name]
         )
@@ -220,16 +157,12 @@ def _render_state_from_deltas(task, pc, deltas):
     )
 
 
-def _result_from_mixed_heads(context, mixed_outputs, expected_head_count):
-    if not isinstance(mixed_outputs, (list, tuple)) or len(mixed_outputs) < 4:
-        raise RuntimeError("mixed v2 binding returned an invalid result")
-    image, radii, depth = mixed_outputs[:3]
-    if len(mixed_outputs) == 4 and isinstance(mixed_outputs[3], (list, tuple)):
-        head_outputs = tuple(mixed_outputs[3])
-    else:
-        head_outputs = tuple(mixed_outputs[3:])
-    if len(head_outputs) != expected_head_count:
-        raise RuntimeError("mixed v2 binding returned the wrong head count")
+def _result_from_mixed_heads(context, mixed_outputs):
+    if not isinstance(mixed_outputs, (list, tuple)) or len(mixed_outputs) != 4:
+        raise RuntimeError("mixed full MLP binding returned an invalid result")
+    image, radii, depth, head_outputs = mixed_outputs
+    if not isinstance(head_outputs, (tuple, list)) or len(head_outputs) != len(HEAD_ORDER):
+        raise RuntimeError("mixed full MLP binding returned the wrong head count")
     result = RenderResult(
         render=image,
         viewspace_points=context.screenspace_points,

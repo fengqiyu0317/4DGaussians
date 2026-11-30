@@ -4,13 +4,10 @@ import math
 import os
 
 from .. import RenderResult
-from .full_mlp import prepare_full_mlp_graph_task
+from .full_mlp import _cache_full_mlp_parameters, finish_full_mlp_task, prepare_full_mlp_graph_task
 from .hexplane_graph import _HexPlaneCudaGraphSlot
-from .legacy.full_mlp_v5 import FullMlpPartition
-from .tensor_tail import (
-    _forward_prepared_with_deform_mlp,
-    _split_raster_v12_enabled,
-)
+from .tasks import _result_from_mixed_heads
+from .tensor_tail import _forward_prepared_with_deform_mlp
 
 
 def _prepare_raster_for_deform_mlp_overlap(context, state, handoff=None):
@@ -121,17 +118,25 @@ def _result_from_prepared_raster(context, raster_outputs):
     )
 
 
-class FullMlpOverlapPartition(FullMlpPartition):
-    """ABI-v5 with Raster prepare overlapped against the HexPlane prefix."""
+class FullMlpOverlapGraphPartition:
+    """Slot-owned HexPlane Graph, v12 raster prepass and full-MLP mixed tail."""
 
-    overlaps_raster_prepare = True
+    def __init__(self, variant):
+        self.variant = variant
+
+    def cache_parameters(self, pc):
+        return _cache_full_mlp_parameters(pc)
+
+    def result_from_mixed(self, context, mixed_outputs):
+        return _result_from_mixed_heads(context, mixed_outputs)
+
+    def finish(self, task, pc, head_outputs):
+        return finish_full_mlp_task(task, pc, head_outputs)
 
     def prepare_raster(self, context, state, handoff=None):
         return _prepare_raster_for_deform_mlp_overlap(context, state, handoff)
 
     def split_raster_tile(self, context, prepared_raster, task):
-        if not _split_raster_v12_enabled():
-            return None
         return _split_raster_v12_tile(
             context,
             prepared_raster,
@@ -146,7 +151,7 @@ class FullMlpOverlapPartition(FullMlpPartition):
         )
 
     def launch_prepared_mixed(
-        self, context, prepared_raster, task, raster_start=None
+        self, context, prepared_raster, task, raster_start
     ):
         return _forward_prepared_with_deform_mlp(
             context,
@@ -161,12 +166,6 @@ class FullMlpOverlapPartition(FullMlpPartition):
 
     def result_from_prepared_solo(self, context, raster_outputs):
         return _result_from_prepared_raster(context, raster_outputs)
-
-
-class FullMlpOverlapGraphPartition(FullMlpOverlapPartition):
-    """Split Raster prefix plus slot-owned CUDA-Graph HexPlane submission."""
-
-    uses_hexplane_cuda_graph = True
 
     def create_prefix_graph(self, context, pc, deform_stream):
         network = pc._deformation.deformation_net

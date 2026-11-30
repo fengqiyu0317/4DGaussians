@@ -86,8 +86,6 @@ def _create_sequence_renderer(
             stage="fine",
             cam_type=cam_type,
             profile_path=tacker_profile,
-            workload_name=workload_name,
-            iteration=iteration,
         )
     if execution_mode != "serial":
         raise ValueError("unknown execution mode: {}".format(execution_mode))

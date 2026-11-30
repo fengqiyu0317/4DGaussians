@@ -9,10 +9,8 @@ class _HexPlaneCudaGraphSlot:
     _WARMUP_STEPS = 3
 
     def __init__(self, network, xyz, timestamp, stream):
-        self._network = network
         self._stream = stream
-        graph_query = getattr(network.grid, "forward_cuda_graph", None)
-        self._graph_query = graph_query if callable(graph_query) else network.grid
+        graph_query = network.grid.forward_cuda_graph
         self._device = getattr(xyz, "device", None)
         self._xyz_shape = tuple(xyz.shape)
         self._timestamp_shape = tuple(timestamp.shape)
@@ -40,7 +38,7 @@ class _HexPlaneCudaGraphSlot:
         torch.cuda.synchronize(self._device)
         with torch.cuda.stream(stream):
             for _ in range(self._WARMUP_STEPS):
-                self._graph_query(self.xyz, self.timestamp)
+                graph_query(self.xyz, self.timestamp)
         stream.synchronize()
 
         self.graph = torch.cuda.CUDAGraph()
@@ -53,7 +51,7 @@ class _HexPlaneCudaGraphSlot:
             capture_error_mode="thread_local",
         ):
             self.output = (
-                self._graph_query(self.xyz, self.timestamp)
+                graph_query(self.xyz, self.timestamp)
                 .to(dtype=torch.float32)
                 .contiguous()
             )

@@ -16,7 +16,7 @@ Graph 生命周期、候选任务配对、HexPlane 映射、ABI 与参数验证�
 入口导入路径还会在隔离子进程中从项目外目录检查，不依赖现有 `PYTHONPATH`。
 HexPlane 映射测试需要 C++ 编译器；缺失时 unittest 会明确标记跳过。
 测试入口显式列出发布文件，避免加载原工作区仍保留但已取消跟踪的实验测试。
-`test_tacker_phase2.py` 同时提供 full-MLP 测试使用的公共 fixture，因此保留。
+`test_full_mlp_partition.py` 检查原生 v13 的 Graph 复用、ABI-v12 调用和光栅化顺序。
 
 ## CUDA 数值测试
 

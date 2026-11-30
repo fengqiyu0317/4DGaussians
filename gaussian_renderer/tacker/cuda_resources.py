@@ -12,7 +12,6 @@ from .schedule_diagnostics import (
     _mixed_pipeline_profile_schedule,
     start_sequence_timing,
 )
-from .tensor_tail import _split_raster_v12_enabled
 
 
 @dataclass
@@ -76,15 +75,13 @@ class CudaScheduleResources:
         mode, _ = _raster_hexplane_experiment()
         if self._green_config is not None:
             if (not self.qualification_mode
-                    or not isinstance(self.partition, FullMlpOverlapGraphPartition)
-                    or not _split_raster_v12_enabled()):
+                    or not isinstance(self.partition, FullMlpOverlapGraphPartition)):
                 raise RuntimeError("Green Contexts experiment requires qualification mode, full_mlp_overlap_graph, and ABI-v12")
             if mode is not None or _mixed_pipeline_profile_schedule() != "both":
                 raise RuntimeError("Green Contexts experiment requires original sampling and the both schedule")
         if mode is not None:
             if (not self.qualification_mode
-                    or not isinstance(self.partition, FullMlpOverlapGraphPartition)
-                    or not _split_raster_v12_enabled()):
+                    or not isinstance(self.partition, FullMlpOverlapGraphPartition)):
                 raise RuntimeError(
                     "Raster/HexPlane experiment requires qualification mode, "
                     "full_mlp_overlap_graph, and ABI-v12"

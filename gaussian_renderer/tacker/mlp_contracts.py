@@ -1,4 +1,4 @@
-"""Candidate contracts for the complete deformation MLP and its overlap schedules."""
+"""Profile contract for the full deformation MLP with a slot-owned Graph prefix."""
 
 from copy import deepcopy
 
@@ -12,8 +12,6 @@ from .contracts import (
     FULL_MLP_MIXED_ABI_SHA256,
     FULL_MLP_MIXED_ABI_VERSION,
     FULL_MLP_OVERLAP_GRAPH_PARTITION_KIND,
-    FULL_MLP_OVERLAP_PARTITION_KIND,
-    FULL_MLP_PARTITION_KIND,
     HEAD_DELTA_OUTPUTS,
     HEAD_ORDER,
     HEAD_OUTPUT_WIDTHS,
@@ -24,11 +22,30 @@ from .contracts import (
     _require_exact,
     _validate_candidate_resources,
     _validate_deterministic_candidate_contract,
-    _validate_phase31_builder_arguments,
+    _validate_mlp_builder_arguments,
 )
+from .tasks import FusionVariant
 
 
-def full_mlp_candidate_contract(
+def fusion_variant_from_candidate(candidate):
+    partition = candidate.get("partition")
+    if candidate.get("execution_mode") != "tacker" or not isinstance(partition, dict):
+        raise TackerProfileError("v13 requires a Tacker Graph candidate")
+    if partition.get("kind") != FULL_MLP_OVERLAP_GRAPH_PARTITION_KIND:
+        raise TackerProfileError("v13 requires full_mlp_overlap_graph")
+    return FusionVariant(
+        variant_id=candidate["variant_id"],
+        selected_heads=_canonical_head_names(partition["selected_heads"], "candidate.partition"),
+        worker_groups=partition["worker_groups"],
+        persistent_blocks=candidate["persistent_blocks"],
+        abi_version=FULL_MLP_MIXED_ABI_VERSION,
+        cuda_symbol=candidate["cuda_symbol"],
+        physical_cta_threads=candidate["physical_cta_threads"],
+        family=FULL_MLP_ABI_FAMILY,
+    )
+
+
+def full_mlp_overlap_graph_candidate_contract(
     variant_id,
     selected_heads=HEAD_ORDER,
     worker_groups=1,
@@ -38,7 +55,7 @@ def full_mlp_candidate_contract(
 ):
     """Build the deterministic Raster + complete deformation-MLP contract."""
 
-    names = _validate_phase31_builder_arguments(
+    names = _validate_mlp_builder_arguments(
         variant_id, selected_heads, worker_groups, persistent_blocks
     )
     if names != HEAD_ORDER:
@@ -54,14 +71,22 @@ def full_mlp_candidate_contract(
         "execution_mode": "tacker",
         "abi_family": FULL_MLP_ABI_FAMILY,
         "partition": {
-            "kind": FULL_MLP_PARTITION_KIND,
+            "kind": FULL_MLP_OVERLAP_GRAPH_PARTITION_KIND,
             "selected_heads": list(names),
             "worker_groups": 1,
             "backend": backend,
         },
+        "prefix_submission": {
+            "backend": "torch.cuda.CUDAGraph",
+            "capture_version": 1,
+            "slot_count": 2,
+            "static_input_copies": ["xyz", "timestamp"],
+            "output_dtype": "float32",
+            "output_width": 32,
+        },
         "fused_nodes": ["raster.render_leaf", _backbone_node()]
         + [_full_head_node(name) for name in names],
-        "parallel_nodes": [],
+        "parallel_nodes": ["raster.prepare", "deformation.hexplane_prefix"],
         "suffix_nodes": ["deformation.apply_residuals"],
         "skipped_python_nodes": [_backbone_node()]
         + [_full_head_node(name) for name in names],
@@ -76,6 +101,8 @@ def full_mlp_candidate_contract(
             "full_mlp_parameters:cache_ready->mixed_done",
             "deform_deltas:mixed_done->residual_ready",
             "render_state:residual_ready->raster_done",
+            "prepared_raster_state:raster_prepare->raster_done",
+            "hexplane_graph_state:slot_capture->raster_done",
         ],
         "backend_named_barriers": [
             {
@@ -126,76 +153,12 @@ def full_mlp_candidate_contract(
             "deform_mlp_threads": 128,
             "deform_mlp_named_barrier_id": 2,
             "direct_grid_default": True,
+            "prepared_raster_deform_mlp_overlap": True,
         },
         "correctness": {"valid": False},
         "performance": None,
         "diagnostics": None,
     }
-
-
-def full_mlp_overlap_candidate_contract(
-    variant_id,
-    selected_heads=HEAD_ORDER,
-    worker_groups=1,
-    persistent_blocks=0,
-    resources=None,
-    backend=FULL_MLP_BACKEND,
-):
-    """Build the opt-in split-prefix schedule for the unchanged ABI-v5 leaf."""
-
-    candidate = full_mlp_candidate_contract(
-        variant_id,
-        selected_heads=selected_heads,
-        worker_groups=worker_groups,
-        persistent_blocks=persistent_blocks,
-        resources=resources,
-        backend=backend,
-    )
-    candidate["partition"]["kind"] = FULL_MLP_OVERLAP_PARTITION_KIND
-    candidate["parallel_nodes"] = [
-        "raster.prepare",
-        "deformation.hexplane_prefix",
-    ]
-    candidate["stream_lifetimes"].append(
-        "prepared_raster_state:raster_prepare->raster_done"
-    )
-    candidate["capability_requirements"][
-        "prepared_raster_deform_mlp_overlap"
-    ] = True
-    return candidate
-
-
-def full_mlp_overlap_graph_candidate_contract(
-    variant_id,
-    selected_heads=HEAD_ORDER,
-    worker_groups=1,
-    persistent_blocks=0,
-    resources=None,
-    backend=FULL_MLP_BACKEND,
-):
-    """Build the opt-in two-slot CUDA-Graph HexPlane prefix schedule."""
-
-    candidate = full_mlp_overlap_candidate_contract(
-        variant_id,
-        selected_heads=selected_heads,
-        worker_groups=worker_groups,
-        persistent_blocks=persistent_blocks,
-        resources=resources,
-        backend=backend,
-    )
-    candidate["partition"]["kind"] = FULL_MLP_OVERLAP_GRAPH_PARTITION_KIND
-    candidate["prefix_submission"] = {
-        "backend": "torch.cuda.CUDAGraph",
-        "capture_version": 1,
-        "slot_count": 2,
-        "static_input_copies": ["xyz", "timestamp"],
-        "output_dtype": "float32",
-        "output_width": 32,
-    }
-    candidate["stream_lifetimes"].append(
-        "hexplane_graph_state:slot_capture->raster_done"
-    )
-    return candidate
 
 
 def _validate_full_mlp_overlap_graph_v2_candidate(candidate):

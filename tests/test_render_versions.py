@@ -28,7 +28,7 @@ class VersionRunnerTests(unittest.TestCase):
         normal = runner.make_plan(self.options())
         gsplat = runner.make_plan(self.options('gsplat_ca'))
         self.assertEqual(normal['qualification_partition'], 'full_mlp_overlap_graph')
-        self.assertEqual(normal['environment']['TACKER_EXPERIMENTAL_MIXED_TENSOR_TAIL_V12'], '1')
+        self.assertEqual(normal['kernel'], 'mixed_abi_v12')
         self.assertEqual(normal['environment']['TACKER_HEXPLANE_FUSED_REDUCTION'], '1')
         self.assertNotIn('TACKER_EXPERIMENTAL_MIXED_TENSOR_TAIL_V12', gsplat['environment'])
         self.assertEqual(gsplat['environment']['TACKER_HEXPLANE_FUSED_REDUCTION'], '0')

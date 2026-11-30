@@ -15,7 +15,8 @@ from .cuda_resources import CudaScheduleResources
 from .deformation_schedule import DeformationSchedule
 from .profiles import load_renderer_profile, selected_tacker_candidate
 from .raster_schedule import RasterSchedule
-from .registry import resolve_fusion_partition
+from .overlap_v13 import FullMlpOverlapGraphPartition
+from .mlp_contracts import fusion_variant_from_candidate
 from .schedule_diagnostics import new_execution_counts, validate_execution_counts
 from .support import tacker_support_reason
 
@@ -39,21 +40,16 @@ class TackerRenderer(DeformationSchedule, RasterSchedule, CudaScheduleResources)
         profile_path=None,
         profile_override=None,
         profile_snapshot_error=None,
-        workload_name=None,
-        iteration=None,
         qualification_mode=False,
     ):
         if getattr(pipe, "raster_backend", "diff_gaussian") != "diff_gaussian":
             raise ValueError("Tacker mixed kernels require raster_backend=diff_gaussian")
-        super().__init__()
         self.pc = pc
         self.pipe = pipe
         self.bg_color = bg_color
         self.scaling_modifier = scaling_modifier
         self.stage = stage
         self.cam_type = cam_type
-        self.workload_name = workload_name
-        self.iteration = iteration
         self.qualification_mode = qualification_mode
         self.device = getattr(pc.get_xyz, "device", None)
 
@@ -71,35 +67,22 @@ class TackerRenderer(DeformationSchedule, RasterSchedule, CudaScheduleResources)
             qualification_mode=qualification_mode,
         )
 
-        # Resolve the selected partition and convert its immutable parameters
-        # once, outside the render loop and all timing ranges.
         self.partition = None
-        self.cached_head_parameters = None
+        self.cached_mlp_parameters = None
         self._cache_ready = None
         self._cache_error = None
-        try:
-            if self.profile is None:
-                cache_values = self._cache_legacy_position_head()
-            else:
-                candidate = selected_tacker_candidate(self.profile)
-                if candidate["execution_mode"] == "tacker":
-                    self.partition = resolve_fusion_partition(candidate)
-                    self.cached_head_parameters = self.partition.cache_parameters(pc)
-                    cache_values = self.partition.cached_tensors(
-                        self.cached_head_parameters
-                    )
-                    self._set_legacy_head_aliases()
-                else:
-                    cache_values = ()
-            if any(getattr(value, "is_cuda", False) for value in cache_values):
-                self._cache_ready = torch.cuda.Event(blocking=False)
-                self._cache_ready.record(torch.cuda.current_stream(self.device))
-        except Exception as error:
-            self._cache_error = str(error)
-
-        self.persistent_blocks = 0
-        if self.partition is not None:
-            self.persistent_blocks = self.partition.variant.persistent_blocks
+        if self.profile is not None:
+            candidate = selected_tacker_candidate(self.profile)
+            if candidate["execution_mode"] == "tacker":
+                try:
+                    variant = fusion_variant_from_candidate(candidate)
+                    self.partition = FullMlpOverlapGraphPartition(variant)
+                    self.cached_mlp_parameters = self.partition.cache_parameters(pc)
+                    if any(tensor.is_cuda for tensor in self.cached_mlp_parameters):
+                        self._cache_ready = torch.cuda.Event(blocking=False)
+                        self._cache_ready.record(torch.cuda.current_stream(self.device))
+                except Exception as error:
+                    self._cache_error = str(error)
 
         self._active = False
         self._last_fallback_reason = None
@@ -129,7 +112,7 @@ class TackerRenderer(DeformationSchedule, RasterSchedule, CudaScheduleResources)
             qualification_mode=self.qualification_mode,
         )
         if reason is None and self._cache_error is not None:
-            return "cannot cache selected-head parameters: {}".format(
+            return "cannot prepare v13 MLP parameters: {}".format(
                 self._cache_error
             )
         return reason
@@ -225,7 +208,7 @@ class TackerRenderer(DeformationSchedule, RasterSchedule, CudaScheduleResources)
             caller_stream = self._begin_sequence_streams()
 
             # D(0) is the only full deformation prefill.  Every steady-state
-            # D(t+1) below is split around the physical selected head.
+            # D(t+1) uses a HexPlane prefix, the mixed MLP, then residuals.
             self._enqueue_full_deformation(current_view, self.slots[0])
             self._last_execution_counts["full_deformation"] += 1
             self._last_execution_counts[

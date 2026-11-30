@@ -7,7 +7,6 @@ from pathlib import Path
 import torch
 
 from .overlap_v13 import _raster_hexplane_experiment, _raster_hexplane_mixed_planes
-from .tensor_tail import _split_raster_v12_enabled
 
 
 _V12_SPLIT_DIAGNOSTIC_SEQUENCE = 0
@@ -15,7 +14,7 @@ _MIXED_PIPELINE_SUFFIX_DIAGNOSTIC_SEQUENCE = 0
 
 
 def _mixed_pipeline_profile_path():
-    """Return the opt-in v11/v12 stage-timeline destination."""
+    """Return the opt-in v13 stage-timeline destination."""
 
     return os.environ.get(
         "TACKER_PROFILE_MIXED_PIPELINE_JSONL"
@@ -87,9 +86,7 @@ class MixedLaunchTiming:
     """Time the raster prepass, prefix wait and mixed launch on the raster stream."""
 
     @classmethod
-    def begin(cls, split_tile, stream):
-        if os.environ.get("TACKER_PROFILE_MIXED_V12_SPLIT_JSONL") and split_tile is None:
-            raise RuntimeError("TACKER_PROFILE_MIXED_V12_SPLIT_JSONL requires ABI-v12")
+    def begin(cls, stream):
         path = _mixed_pipeline_profile_path()
         if path:
             return cls(path, stream)
@@ -163,8 +160,8 @@ class MixedLaunchTiming:
             "raster_logical_blocks": raster_blocks,
             "raster_split_tile": split_tile,
             "raster_prepass_executed": bool(split_tile),
-            "raster_prefix_blocks": split_tile or 0,
-            "raster_mixed_blocks": raster_blocks - (split_tile or 0),
+            "raster_prefix_blocks": split_tile,
+            "raster_mixed_blocks": raster_blocks - split_tile,
             "deform_logical_blocks": (
                 int(next_slot.task.deform_features.shape[0]) + 15
             )
@@ -256,15 +253,14 @@ def new_execution_counts(input_frames):
 def validate_execution_counts(counts, green_prepare_handoff):
     frame_count = counts["input_frames"]
     mixed_count = max(frame_count - 1, 0)
-    split_frames = mixed_count if _split_raster_v12_enabled() else 0
     empty_prepasses = counts.get("empty_raster_prepasses", 0)
-    if not 0 <= empty_prepasses <= split_frames:
+    if not 0 <= empty_prepasses <= mixed_count:
         raise RuntimeError("invalid empty Raster prepass count")
     expected = {
         "full_deformation": 1,
         "prefix": mixed_count,
         "mixed_launches": mixed_count,
-        "raster_prepasses": split_frames - empty_prepasses,
+        "raster_prepasses": mixed_count - empty_prepasses,
         "suffix": mixed_count,
         "solo_raster": 1,
         "outputs": frame_count,

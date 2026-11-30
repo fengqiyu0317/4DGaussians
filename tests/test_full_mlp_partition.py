@@ -1,4 +1,4 @@
-"""CPU-only contracts for ABI-v5 FullMlpPartition cross-frame dispatch."""
+"""CPU contracts for the v13 Graph prefix and ABI-v12 mixed raster path."""
 
 from copy import deepcopy
 import hashlib
@@ -9,13 +9,13 @@ import types
 import unittest
 from unittest import mock
 
-from tests import test_tacker_phase2 as phase2_contracts
 from tests.test_tacker_pipeline import (
     FakeEvent,
     FakeStream,
     FakeTensor,
     GaussianRenderState,
     Linear,
+    _exact_model,
     RenderResult,
     Sequential,
     _load_module,
@@ -34,24 +34,16 @@ def _resources():
     }
 
 
-def _full_profile(module, persistent_blocks=0, overlap=False, graph=False):
+def _full_profile(module, persistent_blocks=0):
     profile = _template_profile(module)
-    if overlap and graph:
-        raise ValueError("overlap and graph test modes are mutually exclusive")
-    if graph:
-        builder = module.full_mlp_overlap_graph_candidate_contract
-    elif overlap:
-        builder = module.full_mlp_overlap_candidate_contract
-    else:
-        builder = module.full_mlp_candidate_contract
-    candidate = builder(
+    candidate = module.full_mlp_overlap_graph_candidate_contract(
         "full_mlp_pb{}".format(persistent_blocks),
         module.HEAD_ORDER,
         worker_groups=1,
         persistent_blocks=persistent_blocks,
         resources=_resources(),
     )
-    profile["candidates"].append(candidate)
+    profile["candidates"][2] = candidate
     profile["selected_variant_id"] = candidate["variant_id"]
     profile["manifest"]["persistent_blocks"] = persistent_blocks
     profile["manifest_sha256"] = module.manifest_sha256(profile["manifest"])
@@ -110,9 +102,15 @@ def _install_tensor_packing(module):
 
 
 def _model_and_context(module, log):
-    helper = phase2_contracts.GenericTaskTest()
-    pc, context, network = helper._model_and_context(
-        module, tuple(module.HEAD_ORDER), log
+    pc = _exact_model()
+    network = pc._deformation.deformation_net
+    context = types.SimpleNamespace(
+        means3D=FakeTensor(2.0, (2, 3)),
+        scales=FakeTensor(3.0, (2, 3)),
+        rotations=FakeTensor(4.0, (2, 4)),
+        opacity=FakeTensor(6.0, (2, 1)),
+        shs=FakeTensor(8.0, (2, 16, 3)),
+        timestamp=FakeTensor(0.25, (2, 1)),
     )
     backbone = Linear(
         32,
@@ -136,67 +134,34 @@ def _model_and_context(module, log):
     context.colors_precomp = None
     context.cov3D_precomp = None
     context.screenspace_points = FakeTensor(shape=(2, 3))
+    network.grid.forward_cuda_graph = network.grid
     return pc, context, network, backbone
 
 
 class CandidateContractTest(unittest.TestCase):
-    def test_prepared_kernel_dispatch_preserves_abi_priority_and_arguments(self):
+    def test_native_v13_dispatches_packed_v12_without_flags(self):
         module = _load_module()
-        task = mock.Mock()
-        task.deform_features.shape = (32, 32)
-        prepared = object()
-        pack = mock.Mock(return_value=object())
+        task, prepared, launch, pack = mock.Mock(), object(), mock.Mock(), mock.Mock()
+        rasterizer = types.SimpleNamespace(render_prepared_with_deform_mlp_tensor_tail_split_raster_overlap=launch)
         head = types.SimpleNamespace(pack_deform_tail_weights_v3=pack)
-        prefix = "render_prepared_with_deform_mlp_"
-        methods = (
-            "overlap",
-            "tensor_tail_overlap",
-            "tensor_tail_low_register_overlap",
-            "tensor_tail_four_cta_overlap",
-            "tensor_tail_balanced_overlap",
-            "tensor_tail_raster_optimized_overlap",
-            "tensor_tail_raster_fast_overlap",
-            "tensor_tail_split_raster_overlap",
+        with mock.patch.dict("sys.modules", {"tacker_4dgs_head": head}), mock.patch.dict(os.environ, {}, clear=True):
+            result = module.layers.tensor_tail._forward_prepared_with_deform_mlp(
+                types.SimpleNamespace(rasterizer=rasterizer), prepared, task, persistent_blocks=4, raster_start=7
+            )
+        self.assertIs(result, launch.return_value)
+        pack.assert_called_once_with(task.full_tail_weights)
+        launch.assert_called_once_with(
+            prepared=prepared, deform_features=task.deform_features, backbone_weight=task.backbone_weight,
+            backbone_bias=task.backbone_bias, first_weights=task.full_first_weights, first_biases=task.full_first_biases,
+            packed_tail_weights=pack.return_value, tail_biases=task.full_tail_biases, persistent_blocks=4, raster_start=7,
         )
-        with mock.patch.dict("sys.modules", {"tacker_4dgs_head": head}):
-            for version, suffix in enumerate(methods, start=5):
-                # The highest enabled version wins. With no flag, use ABI-v5.
-                flags = {
-                    f"TACKER_EXPERIMENTAL_MIXED_TENSOR_TAIL_V{v}": "1"
-                    for v in range(6, version + 1)
-                }
-                launch = mock.Mock()
-                settings = types.SimpleNamespace(image_width=32, image_height=32)
-                rasterizer = types.SimpleNamespace(raster_settings=settings, **{prefix + suffix: launch})
-                context = types.SimpleNamespace(rasterizer=rasterizer)
-                pack.reset_mock()
-                with self.subTest(abi=version), mock.patch.dict(os.environ, flags, clear=True):
-                    result = module._forward_prepared_with_deform_mlp(
-                        context, prepared, task, persistent_blocks=4, raster_start=7
-                    )
-                    self.assertIs(result, launch.return_value)
-                    expected = dict(
-                        prepared=prepared, deform_features=task.deform_features,
-                        backbone_weight=task.backbone_weight, backbone_bias=task.backbone_bias,
-                        first_weights=task.full_first_weights, first_biases=task.full_first_biases,
-                        tail_biases=task.full_tail_biases, persistent_blocks=4,
-                    )
-                    if version == 5:
-                        pack.assert_not_called()
-                        expected["tail_weights"] = task.full_tail_weights
-                    else:
-                        pack.assert_called_once_with(task.full_tail_weights)
-                        expected["packed_tail_weights"] = pack.return_value
-                    if version == 12:
-                        expected["raster_start"] = 7
-                    launch.assert_called_once_with(**expected)
 
     def test_contract_registry_and_frozen_manifests(self):
         module = _load_module()
         profile, candidate = _full_profile(module)
         self.assertIs(module.validate_tacker_profile(profile), profile)
-        partition = module.resolve_fusion_partition(candidate)
-        self.assertIsInstance(partition, module.FullMlpPartition)
+        partition = module.FullMlpOverlapGraphPartition(module.fusion_variant_from_candidate(candidate))
+        self.assertIsInstance(partition, module.FullMlpOverlapGraphPartition)
         self.assertEqual(partition.variant.abi_version, 5)
         self.assertEqual(partition.variant.worker_groups, 1)
         self.assertEqual(partition.variant.selected_heads, module.HEAD_ORDER)
@@ -218,7 +183,7 @@ class CandidateContractTest(unittest.TestCase):
         )
         self.assertEqual(
             hashlib.sha256(deform_path.read_bytes()).hexdigest(),
-            module.DEFORM_MLP_ABI_SHA256,
+            module.layers.contracts.DEFORM_MLP_ABI_SHA256,
         )
         manifest = json.loads(mixed_path.read_text(encoding="utf-8"))
         self.assertEqual(manifest["backend_family"], module.FULL_MLP_ABI_FAMILY)
@@ -227,47 +192,21 @@ class CandidateContractTest(unittest.TestCase):
     def test_contract_rejects_partial_heads_and_extra_worker_groups(self):
         module = _load_module()
         with self.assertRaisesRegex(ValueError, "all heads"):
-            module.full_mlp_candidate_contract("partial", ("pos",))
+            module.full_mlp_overlap_graph_candidate_contract("partial", ("pos",))
         with self.assertRaisesRegex(ValueError, "worker_groups == 1"):
-            module.full_mlp_candidate_contract(
+            module.full_mlp_overlap_graph_candidate_contract(
                 "workers", module.HEAD_ORDER, worker_groups=2
             )
 
-    def test_overlap_contract_is_opt_in_and_keeps_physical_abi_v5(self):
-        module = _load_module()
-        profile, candidate = _full_profile(module, overlap=True)
-        self.assertIs(module.validate_tacker_profile(profile), profile)
-        partition = module.resolve_fusion_partition(candidate)
-        self.assertIsInstance(partition, module.FullMlpOverlapPartition)
-        self.assertTrue(partition.overlaps_raster_prepare)
-        self.assertEqual(candidate["abi_family"], module.FULL_MLP_ABI_FAMILY)
-        self.assertEqual(candidate["cuda_symbol"], "tacker_mix_render_deform_mlp_v5")
-        self.assertEqual(candidate["partition"]["kind"], "full_mlp_overlap")
-        self.assertTrue(
-            candidate["capability_requirements"][
-                "prepared_raster_deform_mlp_overlap"
-            ]
-        )
-        _old_profile, old_candidate = _full_profile(module)
-        self.assertIsInstance(
-            module.resolve_fusion_partition(old_candidate),
-            module.FullMlpPartition,
-        )
-        self.assertNotIsInstance(
-            module.resolve_fusion_partition(old_candidate),
-            module.FullMlpOverlapPartition,
-        )
 
-    def test_graph_overlap_contract_is_a_third_opt_in_schedule(self):
+    def test_graph_profile_describes_slot_owned_prefix(self):
         module = _load_module()
-        profile, candidate = _full_profile(module, graph=True)
+        profile, candidate = _full_profile(module)
         self.assertIs(module.validate_tacker_profile(profile), profile)
-        partition = module.resolve_fusion_partition(candidate)
+        partition = module.FullMlpOverlapGraphPartition(module.fusion_variant_from_candidate(candidate))
         self.assertIsInstance(
             partition, module.FullMlpOverlapGraphPartition
         )
-        self.assertTrue(partition.overlaps_raster_prepare)
-        self.assertTrue(partition.uses_hexplane_cuda_graph)
         self.assertEqual(
             candidate["partition"]["kind"], "full_mlp_overlap_graph"
         )
@@ -283,17 +222,6 @@ class CandidateContractTest(unittest.TestCase):
             },
         )
         self.assertEqual(candidate["cuda_symbol"], "tacker_mix_render_deform_mlp_v5")
-        _overlap_profile, overlap_candidate = _full_profile(
-            module, overlap=True
-        )
-        self.assertIsInstance(
-            module.resolve_fusion_partition(overlap_candidate),
-            module.FullMlpOverlapPartition,
-        )
-        self.assertNotIsInstance(
-            module.resolve_fusion_partition(overlap_candidate),
-            module.FullMlpOverlapGraphPartition,
-        )
 
     def test_v12_default_split_pairs_one_raster_cta_with_two_deform_tiles(self):
         module = _load_module()
@@ -319,7 +247,7 @@ class CandidateContractTest(unittest.TestCase):
             "get",
             side_effect=without_split_override,
         ):
-            split_tile = module._split_raster_v12_tile(
+            split_tile = module.layers.overlap_v13._split_raster_v12_tile(
                 context,
                 prepared_raster,
                 deform_rows=111525,
@@ -340,7 +268,7 @@ class CandidateContractTest(unittest.TestCase):
                 with self.subTest(width=width, height=height):
                     settings = types.SimpleNamespace(image_width=width, image_height=height)
                     context = types.SimpleNamespace(rasterizer=types.SimpleNamespace(raster_settings=settings))
-                    self.assertEqual(module._split_raster_v12_tile(context, prepared, 111525), 0)
+                    self.assertEqual(module.layers.overlap_v13._split_raster_v12_tile(context, prepared, 111525), 0)
 
     def test_old_rasterizer_cannot_run_undersized_two_pass_grid(self):
         module = _load_module()
@@ -351,7 +279,7 @@ class CandidateContractTest(unittest.TestCase):
         task = types.SimpleNamespace(deform_features=FakeTensor(shape=(161, 32)))
         with mock.patch.dict(os.environ, {"TACKER_EXPERIMENTAL_MIXED_TENSOR_TAIL_V12": "1"}):
             with self.assertRaisesRegex(RuntimeError, "rebuild the rasterizer"):
-                module._forward_prepared_with_deform_mlp(context, prepared, task, 0, raster_start=0)
+                module.layers.tensor_tail._forward_prepared_with_deform_mlp(context, prepared, task, 0, raster_start=0)
             rasterizer.render_prepared_with_deform_mlp_tensor_tail_split_raster_overlap.assert_not_called()
 
     def test_deform_then_raster_profile_schedule_is_an_opt_in_boundary(self):
@@ -387,7 +315,7 @@ class PartitionExecutionTest(unittest.TestCase):
         log = []
         pc, context, network, backbone = _model_and_context(module, log)
         _profile, candidate = _full_profile(module)
-        partition = module.resolve_fusion_partition(candidate)
+        partition = module.FullMlpOverlapGraphPartition(module.fusion_variant_from_candidate(candidate))
         cached = partition.cache_parameters(pc)
         self.assertEqual(cached[0].shape, (32, 128))
         self.assertEqual(cached[1].shape, (128,))
@@ -397,8 +325,9 @@ class PartitionExecutionTest(unittest.TestCase):
         self.assertEqual(cached[5].shape, (59,))
 
         stream = module._test_torch.cuda.Stream(device="cuda:0")
-        task = partition.prepare(
-            context, pc, stream, cached, FakeEvent("prefix", log)
+        prefix_graph = types.SimpleNamespace(enqueue=lambda points, timestamp, stream: network.grid(points, timestamp))
+        task = partition.prepare_graph(
+            context, pc, stream, cached, prefix_graph, FakeEvent("prefix", log)
         )
         self.assertEqual(task.deform_features.shape, (2, 32))
         self.assertEqual(backbone.calls, 0)
@@ -406,56 +335,20 @@ class PartitionExecutionTest(unittest.TestCase):
 
         outputs = tuple(
             FakeTensor(20.0 + index, (2, width), "float32")
-            for index, width in enumerate(task.output_widths)
+            for index, width in enumerate(module.HEAD_OUTPUT_WIDTHS.values())
         )
         state = partition.finish(task, pc, outputs)
         self.assertEqual(state.means3D.value, 22.0)
         self.assertEqual(state.scales.value, 24.0)
         self.assertEqual(backbone.calls, 0)
         for head_name in module.HEAD_ORDER:
-            head = getattr(network, module.HEAD_MODULES[head_name])
+            head = getattr(network, module.layers.contracts.HEAD_MODULES[head_name])
             self.assertEqual(head[1].calls, 0)
             self.assertEqual(head[3].calls, 0)
-        self.assertEqual(tuple(task.full_mlp_outputs), module.HEAD_ORDER)
         wrong_rows = list(outputs)
         wrong_rows[0] = FakeTensor(0.0, (3, 3), "float32")
         with self.assertRaisesRegex(ValueError, "row count"):
             partition.finish(task, pc, tuple(wrong_rows))
-
-    def test_public_binding_receives_packed_full_mlp_operands(self):
-        module = _load_module()
-        captured = {}
-
-        class Rasterizer:
-            def forward_with_deform_mlp(self, **kwargs):
-                captured.update(kwargs)
-                outputs = tuple("delta{}".format(index) for index in range(5))
-                return "image", FakeTensor(1.0), "depth", outputs
-
-        context = types.SimpleNamespace(
-            rasterizer=Rasterizer(),
-            means2D="means2d",
-            colors_precomp=None,
-            cov3D_precomp=None,
-            screenspace_points=FakeTensor(),
-        )
-        state = GaussianRenderState("means", "scales", "rot", "opacity", "shs")
-        task = types.SimpleNamespace(
-            deform_features="features",
-            backbone_weight="backbone_weight",
-            backbone_bias="backbone_bias",
-            full_first_weights="first_weights",
-            full_first_biases="first_biases",
-            full_tail_weights="tail_weights",
-            full_tail_biases="tail_biases",
-        )
-        mixed = module._forward_with_deform_mlp(context, state, task, 0)
-        result, outputs = module._result_from_mixed_heads(context, mixed, 5)
-        self.assertEqual(result.render, "image")
-        self.assertEqual(len(outputs), 5)
-        self.assertEqual(captured["deform_features"], "features")
-        self.assertEqual(captured["tail_weights"], "tail_weights")
-        self.assertEqual(captured["persistent_blocks"], 0)
 
 
 class RuntimeAndSchedulerTest(unittest.TestCase):
@@ -479,20 +372,18 @@ class RuntimeAndSchedulerTest(unittest.TestCase):
                 "deform_mlp_threads": 128,
                 "deform_mlp_named_barrier_id": 2,
                 "deform_mlp_direct_grid_default": True,
-                "supported_backend_families": [
-                    module.FIRST_LINEAR_ABI_FAMILY,
-                    module.PACKED_FIRST_LINEAR_ABI_FAMILY,
-                    module.WHOLE_HEAD_ABI_FAMILY,
-                    module.FULL_MLP_ABI_FAMILY,
-                ],
-                "supported_mixed_abis": [1, 2, 3, 4, 5],
+                "supported_backend_families": [module.FULL_MLP_ABI_FAMILY],
+                "supported_mixed_abis": [5],
+                "prepared_raster_deform_mlp_overlap": True,
+                "mixed_render_deform_mlp_tensor_tail_split_raster_abi": 12,
+                "prepared_raster_deform_mlp_tensor_tail_split_raster_overlap": True,
             }
         )
         return result
 
     @staticmethod
     def _runtime_resources(module):
-        result = module._test_resource_requirements(5, 1)
+        result = module._test_resource_requirements(5, 1, module.FULL_MLP_ABI_FAMILY)
         result.update(
             {
                 "backend_abi_version": 5,
@@ -518,12 +409,15 @@ class RuntimeAndSchedulerTest(unittest.TestCase):
         profile, candidate = _full_profile(module)
         capabilities = self._capabilities(module, candidate)
         resources = self._runtime_resources(module)
-        module.layers.support.GaussianRasterizer.forward_with_deform_mlp = lambda self: None
+        self.addCleanup(mock.patch.stopall)
+        for name in ("prepare_for_deform_mlp_overlap", "render_prepared_raster_fast_range",
+                     "render_prepared_with_deform_mlp_tensor_tail_split_raster_overlap", "render_prepared_overlap"):
+            mock.patch.object(module.layers.support.GaussianRasterizer, name, create=True).start()
+        module._test_torch.cuda.CUDAGraph = mock.Mock()
+        module._test_torch.cuda.graph = mock.Mock()
         common = dict(
             stage="fine",
             cam_type="dynerf",
-            workload_name="flame_steak",
-            iteration=14000,
             qualification_mode=True,
         )
         with mock.patch.object(
@@ -534,6 +428,16 @@ class RuntimeAndSchedulerTest(unittest.TestCase):
             self.assertIsNone(
                 module.tacker_support_reason(pc, pipe, profile, **common)
             )
+            caps = dict(capabilities)
+            del caps["mixed_render_deform_mlp_tensor_tail_split_raster_abi"]
+            with mock.patch.object(module.layers.support, "_query_rasterizer_capabilities", return_value=caps):
+                self.assertIn("split_raster_abi", module.tacker_support_reason(pc, pipe, profile, **common))
+                self.assertIsNone(module.tacker_support_reason(pc, pipe, profile, require_native_raster=False, **common))
+            for key, value in (("active_blocks_per_sm", 0), ("launch_supported", False), ("registers_per_thread", 1)):
+                with self.subTest(key=key), mock.patch.object(
+                    module.layers.support, "_query_rasterizer_variant_resources", return_value=dict(resources, **{key: value})
+                ):
+                    self.assertIsNotNone(module.tacker_support_reason(pc, pipe, profile, **common))
             network.grid_pe = 2
             self.assertIn(
                 "grid_pe == 0",
@@ -561,27 +465,34 @@ class RuntimeAndSchedulerTest(unittest.TestCase):
         with mock.patch.object(
             module.layers.scheduler, "tacker_support_reason", return_value=None
         ):
-            for frame_count in (1, 2, 5):
+            for frame_count in (0, 1, 2, 5):
                 renderer = module.TackerRenderer(
                     pc,
                     pipe,
                     FakeTensor(),
                     cam_type="dynerf",
                     profile_override=profile,
-                    workload_name="flame_steak",
-                    iteration=14000,
                     qualification_mode=True,
                 )
 
-                def result():
-                    value = FakeTensor()
+                def store_view(view, slot):
+                    slot.context = view
+
+                def result(slot):
+                    value = FakeTensor(name=slot.context)
                     return RenderResult(value, value, value, value, value)
 
-                renderer._enqueue_full_deformation = lambda _view, _slot: None
-                renderer._enqueue_prefix = lambda _view, _slot: None
-                renderer._enqueue_mixed = lambda _current, _next: result()
+                def mixed(current, following):
+                    self.assertNotEqual(current.context, following.context)
+                    renderer._last_execution_counts["raster_prepasses"] += 1
+                    return result(current)
+
+                renderer._enqueue_full_deformation = store_view
+                renderer._enqueue_prefix = store_view
+                renderer._enqueue_raster_prepare = lambda *_args: None
+                renderer._enqueue_prepared_mixed = mixed
                 renderer._enqueue_suffix = lambda _slot: None
-                renderer._enqueue_solo_raster = lambda _slot: result()
+                renderer._enqueue_prepared_solo_raster = result
                 outputs = list(
                     renderer.render_sequence(
                         iter(str(index) for index in range(frame_count))
@@ -589,6 +500,10 @@ class RuntimeAndSchedulerTest(unittest.TestCase):
                 )
                 counts = renderer.last_execution_counts
                 self.assertEqual(len(outputs), frame_count)
+                self.assertEqual([out["render"].name for out in outputs], list(map(str, range(frame_count))))
+                if not frame_count:
+                    self.assertFalse(any(counts.values()))
+                    continue
                 self.assertEqual(counts["full_deformation"], 1)
                 self.assertEqual(counts["prefix"], frame_count - 1)
                 self.assertEqual(counts["mixed_launches"], frame_count - 1)
@@ -597,6 +512,34 @@ class RuntimeAndSchedulerTest(unittest.TestCase):
                 self.assertEqual(
                     counts["selected_head_evaluations_per_head"], frame_count
                 )
+
+    def test_mixed_failure_replays_only_before_first_output(self):
+        module = _load_module(available=True)
+        _install_tensor_packing(module)
+        pc, _, _, _ = _model_and_context(module, [])
+        profile, _ = _full_profile(module)
+        value = FakeTensor()
+        result = RenderResult(value, value, value, value, value)
+        with mock.patch.object(module.layers.scheduler, "tacker_support_reason", return_value=None):
+            for published in (False, True):
+                with self.subTest(published=published):
+                    renderer = module.TackerRenderer(pc, types.SimpleNamespace(), value, profile_override=profile,
+                                                     qualification_mode=True, cam_type="dynerf")
+                    renderer._enqueue_full_deformation = mock.Mock()
+                    renderer._enqueue_prefix = mock.Mock()
+                    renderer._enqueue_suffix = mock.Mock()
+                    error = RuntimeError("failed native launch")
+                    renderer._raster_frame_pair = mock.Mock(side_effect=[result, error] if published else [error])
+                    frames = renderer.render_sequence(iter(("first", "second", "third")))
+                    if published:
+                        self.assertIs(next(frames)["render"], value)
+                        with self.assertRaisesRegex(RuntimeError, "after output was published"):
+                            next(frames)
+                    else:
+                        self.assertEqual(list(frames), [{"two_stream": v} for v in ("first", "second", "third")])
+                        self.assertIn("failed native launch", renderer.last_fallback_reason)
+                        self.assertFalse(renderer.last_used_tacker)
+                    self.assertFalse(renderer._active)
 
     def test_overlap_waits_for_deform_prefix_only_after_raster_prepare(self):
         module = _load_module(available=True, grad_enabled=False)
@@ -615,12 +558,12 @@ class RuntimeAndSchedulerTest(unittest.TestCase):
                 return (FakeTensor(name="prepared"),)
 
             def split_raster_tile(self, _context, _prepared, _task):
-                return None
+                return 0
 
             def launch_prepared_mixed(
                 self, _context, _prepared, _task, raster_start=None
             ):
-                assert raster_start is None
+                assert raster_start == 0
                 log.append(("launch_mixed", module._test_torch.cuda.current.name))
                 return "mixed"
 
@@ -633,8 +576,9 @@ class RuntimeAndSchedulerTest(unittest.TestCase):
         renderer.raster_stream = FakeStream("raster", 10, log)
         renderer.raster_prefix_stream = renderer.raster_stream
         renderer._green_contexts = None
+        renderer._last_execution_counts = {"raster_prepasses": 0}
         renderer.partition = Partition()
-        current = module._TackerSlot(
+        current = module.layers.cuda_resources._TackerSlot(
             ready=FakeEvent("current_ready", log),
             prefix_ready=FakeEvent("unused_prefix", log),
             mixed_done=FakeEvent("unused_mixed", log),
@@ -644,7 +588,7 @@ class RuntimeAndSchedulerTest(unittest.TestCase):
                 FakeTensor(), FakeTensor(), FakeTensor(), FakeTensor(), FakeTensor()
             ),
         )
-        following = module._TackerSlot(
+        following = module.layers.cuda_resources._TackerSlot(
             ready=FakeEvent("unused_ready", log),
             prefix_ready=FakeEvent("next_prefix", log),
             mixed_done=FakeEvent("mixed_done", log),
@@ -667,8 +611,8 @@ class RuntimeAndSchedulerTest(unittest.TestCase):
         module = _load_module(available=True)
         stream = module._test_torch.cuda.current_stream()
         event = module._test_torch.cuda.Event
-        current = module._TackerSlot(event(), event(), event(), event())
-        following = module._TackerSlot(event(), event(), event(), event(), task=mock.Mock())
+        current = module.layers.cuda_resources._TackerSlot(event(), event(), event(), event())
+        following = module.layers.cuda_resources._TackerSlot(event(), event(), event(), event(), task=mock.Mock())
         renderer = object.__new__(module.TackerRenderer)
         renderer._green_contexts = None
         renderer.raster_stream = stream
@@ -695,7 +639,6 @@ class RuntimeAndSchedulerTest(unittest.TestCase):
                 log.append(("task_record", stream.name))
 
         class Partition:
-            uses_hexplane_cuda_graph = True
 
             def create_prefix_graph(self, context, pc, stream):
                 del context, pc
@@ -726,13 +669,14 @@ class RuntimeAndSchedulerTest(unittest.TestCase):
         renderer = object.__new__(module.TackerRenderer)
         renderer.deform_stream = FakeStream("deform", 11, log)
         renderer.deform_prefix_stream = renderer.deform_stream
+        renderer._last_execution_counts = {"raster_prepasses": 0}
         renderer.partition = Partition()
         renderer.pc = object()
-        renderer.cached_head_parameters = object()
+        renderer.cached_mlp_parameters = object()
         renderer._wait_slot_reuse = lambda _slot, _stream=None: None
         context = types.SimpleNamespace()
         renderer._prepare_context = lambda _view: context
-        slot = module._TackerSlot(
+        slot = module.layers.cuda_resources._TackerSlot(
             ready=FakeEvent("ready", log),
             prefix_ready=FakeEvent("prefix", log),
             mixed_done=FakeEvent("mixed", log),
@@ -758,29 +702,29 @@ class RasterHexPlaneExperimentTest(unittest.TestCase):
     def test_mixed_plane_count_defaults_to_all_and_is_bounded(self):
         module = _load_module()
         with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(module._raster_hexplane_mixed_planes(), 12)
+            self.assertEqual(module.layers.overlap_v13._raster_hexplane_mixed_planes(), 12)
         for value in ("1", "3", "6", "9", "12"):
             with mock.patch.dict(os.environ, {
                 "TACKER_RASTER_HEXPLANE_MIXED_PLANES": value,
             }, clear=True):
-                self.assertEqual(module._raster_hexplane_mixed_planes(), int(value))
+                self.assertEqual(module.layers.overlap_v13._raster_hexplane_mixed_planes(), int(value))
         for value in ("0", "13", "abc", "6.5"):
             with mock.patch.dict(os.environ, {
                 "TACKER_RASTER_HEXPLANE_MIXED_PLANES": value,
             }, clear=True), self.assertRaises(ValueError):
-                module._raster_hexplane_mixed_planes()
+                module.layers.overlap_v13._raster_hexplane_mixed_planes()
 
     def test_mode_is_opt_in_and_rejects_invalid_ratios(self):
         module = _load_module()
         with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(module._raster_hexplane_experiment(), (None, 17))
+            self.assertEqual(module.layers.overlap_v13._raster_hexplane_experiment(), (None, 17))
         for mode, ratio in (("unknown", "17"), ("fused", "0"),
                             ("separate", "2147483648"), ("fused", "abc")):
             with mock.patch.dict(os.environ, {
                 "TACKER_EXPERIMENTAL_RASTER_HEXPLANE": mode,
                 "TACKER_RASTER_HEXPLANE_TASKS_PER_CTA": ratio,
             }, clear=True), self.assertRaises(ValueError):
-                module._raster_hexplane_experiment()
+                module.layers.overlap_v13._raster_hexplane_experiment()
 
     def test_batched_and_block_fused_require_complete_single_task_domains(self):
         module = _load_module()
@@ -788,20 +732,20 @@ class RasterHexPlaneExperimentTest(unittest.TestCase):
             with mock.patch.dict(os.environ, {
                 "TACKER_EXPERIMENTAL_RASTER_HEXPLANE": mode,
             }, clear=True):
-                self.assertEqual(module._raster_hexplane_experiment(), (mode, 1))
+                self.assertEqual(module.layers.overlap_v13._raster_hexplane_experiment(), (mode, 1))
             for extra in ({"TACKER_RASTER_HEXPLANE_TASKS_PER_CTA": "17"},
                           {"TACKER_RASTER_HEXPLANE_MIXED_PLANES": "6"}):
                 with mock.patch.dict(os.environ, {
                     "TACKER_EXPERIMENTAL_RASTER_HEXPLANE": mode, **extra,
                 }, clear=True), self.assertRaises(ValueError):
-                    module._raster_hexplane_experiment()
+                    module.layers.overlap_v13._raster_hexplane_experiment()
 
     def test_deferred_prefix_does_not_publish_unsampled_features(self):
         module = _load_module(available=True, grad_enabled=False)
         _install_tensor_packing(module)
         pc, context, _network, _backbone = _model_and_context(module, [])
-        _profile, candidate = _full_profile(module, graph=True)
-        partition = module.resolve_fusion_partition(candidate)
+        _profile, candidate = _full_profile(module)
+        partition = module.FullMlpOverlapGraphPartition(module.fusion_variant_from_candidate(candidate))
         cached = partition.cache_parameters(pc)
         stream = FakeStream("deform", 11, module._test_log)
         prefix_ready = FakeEvent("prefix_ready", module._test_log)
@@ -852,17 +796,18 @@ class RasterHexPlaneExperimentTest(unittest.TestCase):
         renderer.raster_stream = FakeStream("raster", 10, log)
         renderer.deform_stream = FakeStream("deform", 11, log)
         renderer._green_contexts = None
+        renderer._last_execution_counts = {"raster_prepasses": 0}
         renderer.partition = Partition()
         renderer._last_execution_counts = {"raster_prepasses": 0}
         rasterizer = types.SimpleNamespace(render_prepared_raster_fast_range=
             lambda _prepared, start, end: log.append(("remaining_prefix", start, end)))
-        current = module._TackerSlot(
+        current = module.layers.cuda_resources._TackerSlot(
             FakeEvent("ready", log), FakeEvent("unused", log),
             FakeEvent("unused_mixed", log), FakeEvent("raster_done", log),
             context=types.SimpleNamespace(rasterizer=rasterizer),
             prepared_raster=(FakeTensor(),),
         )
-        following = module._TackerSlot(
+        following = module.layers.cuda_resources._TackerSlot(
             FakeEvent("next_ready", log), FakeEvent("prefix_ready", log),
             FakeEvent("mixed_done", log), FakeEvent("next_raster", log),
             hexplane_graph=Graph(), task=types.SimpleNamespace(

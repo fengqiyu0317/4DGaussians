@@ -622,11 +622,10 @@ class ExtensionApiContractTest(unittest.TestCase):
         self.assertIn("backend family does not match", extension)
         self.assertIn("family=family", python_api)
 
-    def test_v7_binding_capability_and_opt_in_route_are_exposed(self):
+    def test_v7_binding_and_capability_are_exposed(self):
         extension = source("ext.cpp")
         binding_header = source("rasterize_points.h")
         python_api = source("diff_gaussian_rasterization/__init__.py")
-        pipeline = source("../../gaussian_renderer/tacker/legacy/tensor_tail.py")
         for required in (
             "render_prepared_gaussians_with_deform_mlp_tensor_tail_"
             "low_register_overlap",
@@ -642,13 +641,11 @@ class ExtensionApiContractTest(unittest.TestCase):
             "def render_prepared_with_deform_mlp_tensor_tail_low_register_overlap(",
             python_api,
         )
-        self.assertIn("TACKER_EXPERIMENTAL_MIXED_TENSOR_TAIL_V7", pipeline)
 
-    def test_v8_binding_capability_and_opt_in_route_are_exposed(self):
+    def test_v8_binding_and_capability_are_exposed(self):
         extension = source("ext.cpp")
         binding_header = source("rasterize_points.h")
         python_api = source("diff_gaussian_rasterization/__init__.py")
-        pipeline = source("../../gaussian_renderer/tacker/legacy/tensor_tail.py")
         for required in (
             "render_prepared_gaussians_with_deform_mlp_tensor_tail_"
             "four_cta_overlap",
@@ -664,13 +661,11 @@ class ExtensionApiContractTest(unittest.TestCase):
             "def render_prepared_with_deform_mlp_tensor_tail_four_cta_overlap(",
             python_api,
         )
-        self.assertIn("TACKER_EXPERIMENTAL_MIXED_TENSOR_TAIL_V8", pipeline)
 
-    def test_v9_binding_capability_and_opt_in_route_are_exposed(self):
+    def test_v9_binding_and_capability_are_exposed(self):
         extension = source("ext.cpp")
         binding_header = source("rasterize_points.h")
         python_api = source("diff_gaussian_rasterization/__init__.py")
-        pipeline = source("../../gaussian_renderer/tacker/legacy/tensor_tail.py")
         for required in (
             "render_prepared_gaussians_with_deform_mlp_tensor_tail_"
             "balanced_overlap",
@@ -686,24 +681,16 @@ class ExtensionApiContractTest(unittest.TestCase):
             "def render_prepared_with_deform_mlp_tensor_tail_balanced_overlap(",
             python_api,
         )
-        self.assertIn("TACKER_EXPERIMENTAL_MIXED_TENSOR_TAIL_V9", pipeline)
 
-    def test_v10_v11_bindings_and_opt_in_routes_are_exposed(self):
+    def test_v10_v11_bindings_are_exposed(self):
         extension = source("ext.cpp")
         binding_header = source("rasterize_points.h")
         python_api = source("diff_gaussian_rasterization/__init__.py")
-        pipeline = source("../../gaussian_renderer/tacker/legacy/tensor_tail.py")
-        for suffix, abi in (
-            ("raster_optimized", "V10"),
-            ("raster_fast", "V11"),
-        ):
+        for suffix in ("raster_optimized", "raster_fast"):
             self.assertIn(
                 "render_prepared_gaussians_with_deform_mlp_tensor_tail_"
                 f"{suffix}_overlap",
                 extension,
-            )
-            self.assertIn(
-                f"TACKER_EXPERIMENTAL_MIXED_TENSOR_TAIL_{abi}", pipeline
             )
         self.assertIn(
             "RenderPreparedGaussiansWithDeformMlpTensorTailRasterOptimizedOverlapCUDA",
@@ -756,7 +743,6 @@ class ExtensionApiContractTest(unittest.TestCase):
         extension = source("ext.cpp")
         binding_header = source("rasterize_points.h")
         python_api = source("diff_gaussian_rasterization/__init__.py")
-        pipeline = source("../../gaussian_renderer/tacker/legacy/tensor_tail.py")
         for symbol in (
             "tacker_mix_render_deform_mlp_tensor_tail_"
             "raster_optimized_v10_diagnostic",
@@ -778,12 +764,6 @@ class ExtensionApiContractTest(unittest.TestCase):
         self.assertIn(
             "def profile_prepared_deform_mlp_tensor_tail_raster_overlap(",
             python_api,
-        )
-        self.assertIn(
-            "TACKER_PROFILE_MIXED_BALANCED_SUBGROUP_MODE", pipeline
-        )
-        self.assertIn(
-            "TACKER_PROFILE_MIXED_BALANCED_SUBGROUP_JSONL", pipeline
         )
         self.assertIn(
             "deform_tiles <= raster_blocks", cuda
@@ -839,7 +819,7 @@ class ExtensionApiContractTest(unittest.TestCase):
             "def render_prepared_raster_fast_range(", python_api
         )
         self.assertIn(
-            "TACKER_EXPERIMENTAL_MIXED_TENSOR_TAIL_V12", pipeline
+            "render_prepared_with_deform_mlp_tensor_tail_split_raster_overlap", pipeline
         )
         self.assertIn(
             "launch_prepared_raster_prefix", scheduler

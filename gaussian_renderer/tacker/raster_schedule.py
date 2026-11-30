@@ -1,27 +1,22 @@
-"""Submit legacy raster work or overlap prepared raster work with the next deformation."""
+"""Overlap prepared raster work with the next deformation."""
 
 import torch
 
 from .. import _record_context_stream
-from .legacy.scheduler import LegacyRasterSchedule
 from .schedule_diagnostics import MixedLaunchTiming, _mixed_pipeline_profile_path, start_interval
 from .tasks import _record_stream_tree
 
 
-class RasterSchedule(LegacyRasterSchedule):
-    """Select the partition's raster path for frame pairs and the final frame."""
+class RasterSchedule:
+    """Submit prepared raster work for each pair and drain the last frame."""
 
     def _raster_frame_pair(self, current_slot, next_slot):
-        if getattr(self.partition, "overlaps_raster_prepare", False):
-            self._enqueue_raster_prepare(current_slot, next_slot)
-            return self._enqueue_prepared_mixed(current_slot, next_slot)
-        return self._enqueue_mixed(current_slot, next_slot)
+        self._enqueue_raster_prepare(current_slot, next_slot)
+        return self._enqueue_prepared_mixed(current_slot, next_slot)
 
     def _raster_last_frame(self, slot):
-        if getattr(self.partition, "overlaps_raster_prepare", False):
-            self._enqueue_raster_prepare(slot)
-            return self._enqueue_prepared_solo_raster(slot)
-        return self._enqueue_solo_raster(slot)
+        self._enqueue_raster_prepare(slot)
+        return self._enqueue_prepared_solo_raster(slot)
 
     def _enqueue_raster_prepare(self, slot, next_slot=None):
         stream = self.raster_prefix_stream
@@ -92,32 +87,28 @@ class RasterSchedule(LegacyRasterSchedule):
                 current_slot.prepared_raster,
                 next_slot.task,
             )
-            timing = MixedLaunchTiming.begin(split_tile, self.raster_stream)
-            if split_tile is not None:
-                _record_stream_tree(
-                    current_slot.prepared_raster, self.raster_stream
+            timing = MixedLaunchTiming.begin(self.raster_stream)
+            _record_stream_tree(
+                current_slot.prepared_raster, self.raster_stream
+            )
+            if getattr(next_slot.hexplane_graph, "deferred_sampling", False):
+                self._enqueue_deferred_sampling(current_slot, next_slot, split_tile)
+            elif split_tile > 0:
+                self.partition.launch_prepared_raster_prefix(
+                    current_slot.context,
+                    current_slot.prepared_raster,
+                    split_tile,
                 )
-                if getattr(next_slot.hexplane_graph, "deferred_sampling", False):
-                    self._enqueue_deferred_sampling(current_slot, next_slot, split_tile)
-                elif split_tile > 0:
-                    self.partition.launch_prepared_raster_prefix(
-                        current_slot.context,
-                        current_slot.prepared_raster,
-                        split_tile,
-                    )
-                if split_tile > 0:
-                    self._last_execution_counts["raster_prepasses"] += 1
-                else:
-                    counts = self._last_execution_counts
-                    counts["empty_raster_prepasses"] = counts.get("empty_raster_prepasses", 0) + 1
+            if split_tile > 0:
+                self._last_execution_counts["raster_prepasses"] += 1
+            else:
+                counts = self._last_execution_counts
+                counts["empty_raster_prepasses"] = counts.get("empty_raster_prepasses", 0) + 1
             if timing is not None:
                 timing.prepass_end.record(self.raster_stream)
             self.raster_stream.wait_event(next_slot.prefix_ready)
             if timing is not None:
                 timing.mixed_start.record(self.raster_stream)
-            _record_stream_tree(
-                current_slot.prepared_raster, self.raster_stream
-            )
             next_slot.task.record_stream(self.raster_stream)
 
             mixed = self.partition.launch_prepared_mixed(
@@ -132,7 +123,6 @@ class RasterSchedule(LegacyRasterSchedule):
                 current_slot.context, mixed
             )
             next_slot.mixed_outputs = head_outputs
-            next_slot.task.mixed_outputs = head_outputs
             _record_stream_tree(head_outputs, self.raster_stream)
             result.record_stream(self.raster_stream)
 

@@ -61,8 +61,6 @@ def make_plan(args):
         'TACKER_HEXPLANE_FUSED_REDUCTION': '1' if args.variant == 'v13' else '0',
         'TACKER_HEXPLANE_REDUCTION_THREADS': '256',
     }
-    if args.variant == 'v13':
-        env['TACKER_EXPERIMENTAL_MIXED_TENSOR_TAIL_V12'] = '1'
     return {
         'variant': args.variant, 'qualification_mode': True,
         'qualification_partition': 'full_mlp_overlap_graph',
@@ -162,11 +160,9 @@ def run(plan):
         views = [cameras[index] for index in range(plan['frames'])]
         bg = torch.tensor([1, 1, 1] if options.white_background else [0, 0, 0],
                           dtype=torch.float32, device='cuda')
-        common = dict(workload_name=profile['manifest']['workload'],
-                      iteration=profile['manifest']['iteration'], cam_type=scene.dataset_type)
         if plan['variant'] == 'v13':
             renderer = TackerRenderer(pc, pipeline, bg, profile_override=profile,
-                                      qualification_mode=True, **common)
+                                      qualification_mode=True, cam_type=scene.dataset_type)
             if renderer.fallback_reason is not None:
                 raise RuntimeError(renderer.fallback_reason)
         else:
@@ -175,7 +171,9 @@ def run(plan):
             validate_profile_view_resolutions(views, profile)
             renderer = GsplatMixedRenderer(pc, pipeline, bg, plan['profile'],
                                           kernel_variant='tensor_v7_ca', physical_blocks=0,
-                                          fused=True, candidate_pairing=True, **common)
+                                          fused=True, candidate_pairing=True, cam_type=scene.dataset_type,
+                                          workload_name=profile['manifest']['workload'],
+                                          iteration=profile['manifest']['iteration'])
         frames = renderer.render_sequence(views)
         images = output / 'renders'
         images.mkdir()

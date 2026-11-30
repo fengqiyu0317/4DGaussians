@@ -7,6 +7,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import statistics
 import sys
 import tempfile
 import types
@@ -204,11 +205,7 @@ class DummyTwoStreamRenderer:
 
 
 class GaussianRasterizer:
-    def forward_with_head(self, **_kwargs):
-        raise AssertionError("the CPU contract must install a physical stub")
-
-    def forward_with_heads(self, **_kwargs):
-        raise AssertionError("the CPU contract must install a physical v2 stub")
+    pass
 
 
 def _load_module(available=False, grad_enabled=False, capability=(8, 6)):
@@ -225,55 +222,22 @@ def _load_module(available=False, grad_enabled=False, capability=(8, 6)):
 
     capabilities = {
         "stream_aware": True,
-        "mixed_render_head_abi": 1,
-        "mixed_render_head": True,
-        "mixed_symbol": "tacker_mix_render_head_v1",
-        "mixed_manifest_sha256": (
-            "231c90c429321b2673b88ecd09efb40b6aedda7a23f3e061a2bcedec06d44426"
-        ),
-        "head_manifest_sha256": (
-            "24570aa6e67e8b9b10fa94524fec4dc03a4eb3fdc3bf822af34c2c52ce4937ac"
-        ),
         "sm_target": "sm_86",
-        "mixed_threads": 384,
         "raster_threads": 256,
-        "head_threads": 128,
-        "head_thread_base": 256,
-        "head_features": 128,
         "raster_named_barrier_id": 1,
         "rasterizer_commit": "e49506654e8e11ed8a62d22bcb693e943fdecacf",
-        "mixed_render_heads_abi": 2,
-        "mixed_render_heads": True,
-        "mixed_multi_symbol": "tacker_mix_render_heads_v2",
-        "mixed_multi_manifest_sha256": (
-            "310b15957c5920773bb03a61a37c5771f6d4570393061ece4e1805fd20989056"
-        ),
-        "head_multi_manifest_sha256": (
-            "9d6a1558acd6b642b975bcabe22abcbe3fd7242e4c9e0d635636ef4d2eb5da7f"
-        ),
-        "max_head_tasks": 5,
-        "max_mixed_heads": 5,
-        "min_worker_groups": 1,
-        "max_worker_groups": 5,
-        "worker_group_threads": 128,
-        "head_descriptor_named_barrier_id": 2,
-        "supported_worker_groups": [1, 2, 3, 4, 5],
-        "mixed_threads_by_worker_groups": {
-            worker_groups: 256 + 128 * worker_groups
-            for worker_groups in range(1, 6)
-        },
         "resource_query": "tacker_resource_requirements",
     }
     diff_stub = types.ModuleType("diff_gaussian_rasterization")
     diff_stub.GaussianRasterizer = GaussianRasterizer
     diff_stub.tacker_capabilities = lambda: dict(capabilities)
 
-    def resource_requirements(abi_version=2, worker_groups=1):
-        physical_threads = (
-            384 if abi_version == 1 else 256 + 128 * worker_groups
-        )
+    def resource_requirements(abi_version, worker_groups, family):
+        physical_threads = 384
         return {
             "abi_version": abi_version,
+            "backend_family": family,
+            "backend_abi_version": abi_version,
             "worker_groups": worker_groups,
             "physical_threads": physical_threads,
             "device_ordinal": 0,
@@ -296,15 +260,6 @@ def _load_module(available=False, grad_enabled=False, capability=(8, 6)):
         }
 
     diff_stub.tacker_resource_requirements = resource_requirements
-    diff_stub.tacker_variant_resources = lambda worker_groups: {
-        **resource_requirements(2, worker_groups),
-        "block_threads": 256 + 128 * worker_groups,
-        "registers_per_thread": 32,
-        "static_shared_memory_bytes": 0,
-        "max_threads_per_block": 1024,
-        "active_blocks_per_sm": 1,
-    }
-
     renderer_stub = types.ModuleType("gaussian_renderer")
     renderer_stub.GaussianRasterizer = GaussianRasterizer
     renderer_stub.GaussianRenderState = GaussianRenderState
@@ -336,21 +291,7 @@ def _load_module(available=False, grad_enabled=False, capability=(8, 6)):
 
 
 def _template_profile(module):
-    """Build an in-memory legacy profile for CPU dispatch and admission tests."""
-    profile = module.load_tacker_profile(QUALIFICATION_PROFILE_PATH)
-    fixture_path = ROOT / "tests" / "fixtures" / "legacy_pos_l1_sm86.json"
-    selected = json.loads(fixture_path.read_text(encoding="utf-8"))
-    profile["candidates"] = [
-        candidate for candidate in profile["candidates"]
-        if candidate["variant_id"] in ("serial", "two_stream")
-    ]
-    profile["candidates"].append(selected)
-    profile["selected_variant_id"] = selected["variant_id"]
-    profile["manifest"]["persistent_blocks"] = selected["persistent_blocks"]
-    profile["manifest_sha256"] = module.manifest_sha256(profile["manifest"])
-    profile["note"] = "Synthetic CPU-only legacy dispatch fixture; never deploy."
-    profile["profile_sha256"] = module.profile_sha256(profile)
-    return module.validate_tacker_profile(profile)
+    return module.load_tacker_profile(QUALIFICATION_PROFILE_PATH)
 
 
 def _valid_profile(module):
@@ -358,12 +299,12 @@ def _valid_profile(module):
     trials = {
         "serial": [80.0] * 10,
         "two_stream": [90.0] * 10,
-        "legacy_pos_l1": [100.0] * 10,
+        "full_mlp_overlap_graph_pb0": [100.0] * 10,
     }
     for candidate in profile["candidates"]:
         variant_id = candidate["variant_id"]
         candidate["benchmark_candidate_name"] = (
-            "current_tacker" if variant_id == "legacy_pos_l1" else variant_id
+            "current_tacker" if variant_id == "full_mlp_overlap_graph_pb0" else variant_id
         )
         candidate["correctness"] = {
             "valid": True,
@@ -401,24 +342,24 @@ def _valid_profile(module):
             "median_throughput_fps": trials[variant_id][0],
         }
     profile["selection"] = {
-        "eligible_variant_ids": ["legacy_pos_l1", "two_stream", "serial"],
+        "eligible_variant_ids": ["full_mlp_overlap_graph_pb0", "two_stream", "serial"],
         "ineligible_variant_ids": [],
         "global_median_fps_ranking": [
-            "legacy_pos_l1",
+            "full_mlp_overlap_graph_pb0",
             "two_stream",
             "serial",
         ],
-        "experimental_winner_variant_id": "legacy_pos_l1",
-        "deployment_winner_variant_id": "legacy_pos_l1",
-        "incumbent_variant_id": "legacy_pos_l1",
+        "experimental_winner_variant_id": "full_mlp_overlap_graph_pb0",
+        "deployment_winner_variant_id": "full_mlp_overlap_graph_pb0",
+        "incumbent_variant_id": "full_mlp_overlap_graph_pb0",
         "equivalence": {
             "fraction": 0.005,
-            "candidate_variant_ids_in_preference_order": ["legacy_pos_l1"],
-            "preferred_variant_id": "legacy_pos_l1",
+            "candidate_variant_ids_in_preference_order": ["full_mlp_overlap_graph_pb0"],
+            "preferred_variant_id": "full_mlp_overlap_graph_pb0",
         },
         "promotion": {
-            "challenger_variant_id": "legacy_pos_l1",
-            "incumbent_variant_id": "legacy_pos_l1",
+            "challenger_variant_id": "full_mlp_overlap_graph_pb0",
+            "incumbent_variant_id": "full_mlp_overlap_graph_pb0",
             "minimum_median_fps_ratio": 1.01,
             "minimum_bootstrap_lower_exclusive": 1.0,
             "required": False,
@@ -451,7 +392,7 @@ def _paired_comparison(
         challenger["benchmark_candidate_name"],
         incumbent["benchmark_candidate_name"],
     )
-    lower, upper = module._paired_bootstrap_interval(
+    lower, upper = module.layers.selection._paired_bootstrap_interval(
         challenger_trials,
         incumbent_trials,
         resamples,
@@ -469,7 +410,7 @@ def _paired_comparison(
         "reference": incumbent["benchmark_candidate_name"],
         "round_indices": list(challenger_performance["round_indices"]),
         "paired_fps_ratios": ratios,
-        "median_paired_fps_ratio": module.layers.selection.statistics.median(ratios),
+        "median_paired_fps_ratio": statistics.median(ratios),
         "median_fps_ratio": (
             challenger_performance["median_throughput_fps"]
             / incumbent_performance["median_throughput_fps"]
@@ -543,7 +484,7 @@ def _profile_with_challenger(module, challenger_trials):
         "trial_count": len(challenger_trials),
         "round_indices": list(range(len(challenger_trials))),
         "throughput_fps_trials": list(challenger_trials),
-        "median_throughput_fps": module.layers.selection.statistics.median(challenger_trials),
+        "median_throughput_fps": statistics.median(challenger_trials),
     }
     profile["candidates"].append(challenger)
     ranking = sorted(
@@ -611,56 +552,6 @@ def _profile_with_challenger(module, challenger_trials):
     }
     profile["profile_sha256"] = module.profile_sha256(profile)
     return profile
-
-
-def _valid_legacy_profile(module):
-    manifest = {
-        "rasterizer_commit": module.RASTERIZER_COMMIT,
-        "pair_key": module.PAIR_KEY,
-        "cuda_arch": "sm_86",
-        "compute_capability": [8, 6],
-        "gpu_name": "NVIDIA RTX A6000",
-        "workload": "flame_steak",
-        "iteration": 14000,
-        "gaussian_count": 111525,
-        "resolution": [1352, 1014],
-        "physical_cta_threads": 384,
-        "raster_thread_range_inclusive": [0, 255],
-        "head_thread_range_inclusive": [256, 383],
-        "raster_named_barrier_id": 1,
-        "head_named_barrier_ids": [],
-        "head_input_dtype": "float16",
-        "head_weight_dtype": "float16",
-        "head_bias_dtype": "float32",
-        "head_accumulation_dtype": "float32",
-        "head_output_dtype": "float32",
-        "persistent_blocks": 7000,
-    }
-    return {
-        "schema_version": 1,
-        "manifest": manifest,
-        "manifest_sha256": module.manifest_sha256(manifest),
-        "thresholds": {
-            "raster_slowdown_pct_max": 5.0,
-            "mixed_p50_strictly_less_than_solo_sum": True,
-            "end_to_end_ratio_max": 1.0,
-            "psnr_drop_db_max": 0.05,
-            "ssim_drop_max": 0.0001,
-            "lpips_increase_max": 0.0001,
-        },
-        "admission": {"enabled": True, "valid": True},
-        "measurements": {
-            "raster_slowdown_pct": 50.0,
-            "mixed_p50_ms": 7.0,
-            "solo_raster_p50_ms": 4.0,
-            "solo_head_p50_ms": 1.0,
-            "tacker_end_to_end_p50_ms": 12.0,
-            "two_stream_end_to_end_p50_ms": 10.0,
-            "psnr_drop_db": 0.05,
-            "ssim_drop": 0.0001,
-            "lpips_increase": 0.0001,
-        },
-    }
 
 
 class ReLU:
@@ -820,6 +711,16 @@ class ProfileContractTest(unittest.TestCase):
             ):
                 self.module.load_tacker_profile(symlink)
 
+    def test_old_schema_and_partition_are_rejected(self):
+        profile = _template_profile(self.module)
+        with self.assertRaisesRegex(self.module.TackerProfileError, "schema_version"):
+            self.module.validate_tacker_profile(dict(profile, schema_version=1))
+        candidate = profile["candidates"][2]
+        candidate["partition"]["kind"] = "first_linear_heads"
+        profile["profile_sha256"] = self.module.profile_sha256(profile)
+        with self.assertRaises(self.module.TackerProfileError):
+            self.module.validate_tacker_profile(profile)
+
     def test_missing_profile_has_visible_fail_closed_reason(self):
         with tempfile.TemporaryDirectory() as directory:
             missing = Path(directory) / "missing.json"
@@ -917,7 +818,7 @@ class ProfileContractTest(unittest.TestCase):
         selected = next(
             item
             for item in profile["candidates"]
-            if item["variant_id"] == "legacy_pos_l1"
+            if item["variant_id"] == "full_mlp_overlap_graph_pb0"
         )
         selected["diagnostics"].update(
             {
@@ -939,21 +840,12 @@ class ProfileContractTest(unittest.TestCase):
             failing_selected = next(
                 item
                 for item in failing["candidates"]
-                if item["variant_id"] == "legacy_pos_l1"
+                if item["variant_id"] == "full_mlp_overlap_graph_pb0"
             )
             failing_selected["correctness"][key] = value
             failing["profile_sha256"] = self.module.profile_sha256(failing)
             self.assertIn("correctness threshold", self.module.tacker_profile_admission_reason(failing))
 
-    def test_schema_v1_is_read_only_compatible_without_old_performance_vetoes(self):
-        profile = _valid_legacy_profile(self.module)
-
-        self.assertIs(self.module.validate_tacker_profile(profile), profile)
-        self.assertIsNone(self.module.tacker_profile_admission_reason(profile))
-        self.assertEqual(
-            self.module.selected_tacker_candidate(profile)["variant_id"],
-            "legacy_pos_l1",
-        )
 
     def test_selection_and_measurement_tampering_breaks_profile_hash(self):
         profile = _valid_profile(self.module)
@@ -996,7 +888,7 @@ class ProfileContractTest(unittest.TestCase):
     def test_v2_selects_one_of_multiple_current_abi_candidates(self):
         profile = _valid_profile(self.module)
         alternative = deepcopy(profile["candidates"][2])
-        alternative["variant_id"] = "pos_l1_pb80"
+        alternative["variant_id"] = "graph_pb80"
         alternative["benchmark_candidate_name"] = "future"
         alternative["persistent_blocks"] = 80
         alternative["performance"] = {
@@ -1015,8 +907,8 @@ class ProfileContractTest(unittest.TestCase):
             "variant_id"
         ]
         profile["selection"]["eligible_variant_ids"] = [
-            "pos_l1_pb80",
-            "legacy_pos_l1",
+            "graph_pb80",
+            "full_mlp_overlap_graph_pb0",
             "two_stream",
             "serial",
         ]
@@ -1104,7 +996,7 @@ class ProfileContractTest(unittest.TestCase):
             "eligible_variant_ids": [
                 "zz_variant",
                 "aa_variant",
-                "legacy_pos_l1",
+                "full_mlp_overlap_graph_pb0",
                 "two_stream",
                 "serial",
             ],
@@ -1112,13 +1004,13 @@ class ProfileContractTest(unittest.TestCase):
             "global_median_fps_ranking": [
                 "zz_variant",
                 "aa_variant",
-                "legacy_pos_l1",
+                "full_mlp_overlap_graph_pb0",
                 "two_stream",
                 "serial",
             ],
             "experimental_winner_variant_id": "zz_variant",
             "deployment_winner_variant_id": "zz_variant",
-            "incumbent_variant_id": "legacy_pos_l1",
+            "incumbent_variant_id": "full_mlp_overlap_graph_pb0",
             "equivalence": {
                 "fraction": 0.005,
                 "candidate_variant_ids_in_preference_order": [
@@ -1129,7 +1021,7 @@ class ProfileContractTest(unittest.TestCase):
             },
             "promotion": {
                 "challenger_variant_id": "zz_variant",
-                "incumbent_variant_id": "legacy_pos_l1",
+                "incumbent_variant_id": "full_mlp_overlap_graph_pb0",
                 "minimum_median_fps_ratio": 1.01,
                 "minimum_bootstrap_lower_exclusive": 1.0,
                 "required": True,
@@ -1191,7 +1083,7 @@ class ProfileContractTest(unittest.TestCase):
 
     def test_runtime_recomputes_bootstrap_and_rejects_forged_ci(self):
         trials = [80.0] * 4 + [102.0] * 6
-        one_sample_lower, _ = self.module._paired_bootstrap_interval(
+        one_sample_lower, _ = self.module.layers.selection._paired_bootstrap_interval(
             trials,
             [100.0] * 10,
             1,
@@ -1276,27 +1168,27 @@ class ProfileContractTest(unittest.TestCase):
             {
                 "eligible_variant_ids": [
                     "two_stream",
-                    "legacy_pos_l1",
+                    "full_mlp_overlap_graph_pb0",
                     "serial",
                 ],
                 "global_median_fps_ranking": [
                     "two_stream",
-                    "legacy_pos_l1",
+                    "full_mlp_overlap_graph_pb0",
                     "serial",
                 ],
                 "experimental_winner_variant_id": "two_stream",
-                "deployment_winner_variant_id": "legacy_pos_l1",
+                "deployment_winner_variant_id": "full_mlp_overlap_graph_pb0",
                 "equivalence": {
                     "fraction": 0.005,
                     "candidate_variant_ids_in_preference_order": [
-                        "legacy_pos_l1",
+                        "full_mlp_overlap_graph_pb0",
                         "two_stream",
                     ],
-                    "preferred_variant_id": "legacy_pos_l1",
+                    "preferred_variant_id": "full_mlp_overlap_graph_pb0",
                 },
                 "promotion": {
                     "challenger_variant_id": "two_stream",
-                    "incumbent_variant_id": "legacy_pos_l1",
+                    "incumbent_variant_id": "full_mlp_overlap_graph_pb0",
                     "minimum_median_fps_ratio": 1.01,
                     "minimum_bootstrap_lower_exclusive": 1.0,
                     "required": False,
@@ -1393,7 +1285,7 @@ class ProfileContractTest(unittest.TestCase):
         profile["selected_variant_id"] = "replacement"
         profile["selection"] = {
             "eligible_variant_ids": ["two_stream", "replacement", "serial"],
-            "ineligible_variant_ids": ["legacy_pos_l1"],
+            "ineligible_variant_ids": ["full_mlp_overlap_graph_pb0"],
             "global_median_fps_ranking": [
                 "two_stream",
                 "replacement",
@@ -1401,7 +1293,7 @@ class ProfileContractTest(unittest.TestCase):
             ],
             "experimental_winner_variant_id": "two_stream",
             "deployment_winner_variant_id": "replacement",
-            "incumbent_variant_id": "legacy_pos_l1",
+            "incumbent_variant_id": "full_mlp_overlap_graph_pb0",
             "equivalence": {
                 "fraction": 0.005,
                 "candidate_variant_ids_in_preference_order": [
@@ -1412,7 +1304,7 @@ class ProfileContractTest(unittest.TestCase):
             },
             "promotion": {
                 "challenger_variant_id": "replacement",
-                "incumbent_variant_id": "legacy_pos_l1",
+                "incumbent_variant_id": "full_mlp_overlap_graph_pb0",
                 "minimum_median_fps_ratio": 1.01,
                 "minimum_bootstrap_lower_exclusive": 1.0,
                 "required": True,
@@ -1453,96 +1345,18 @@ class ProfileContractTest(unittest.TestCase):
 
 
 class SupportGateContractTest(unittest.TestCase):
-    def test_exact_contract_admits_and_specific_changes_explain_fallback(self):
-        module = _load_module(available=True, grad_enabled=False)
-        pc = _exact_model(training=False)
-        pipe = types.SimpleNamespace(
-            debug=False,
-            compute_cov3D_python=False,
-            convert_SHs_python=False,
-        )
-        profile = _valid_profile(module)
 
-        self.assertIsNone(
-            module.tacker_support_reason(
-                pc,
-                pipe,
-                profile,
-                stage="fine",
-                cam_type="dynerf",
-                workload_name="flame_steak",
-                iteration=14000,
-            )
-        )
-
-        pc._deformation.deformation_net.args.no_dx = True
-        self.assertIn(
-            "no_dx",
-            module.tacker_support_reason(
-                pc,
-                pipe,
-                profile,
-                stage="fine",
-                cam_type="dynerf",
-                workload_name="flame_steak",
-                iteration=14000,
-            ),
-        )
-        pc._deformation.deformation_net.args.no_dx = False
-        module._test_torch.cuda.capability = (8, 0)
-        self.assertIn(
-            "8.6",
-            module.tacker_support_reason(
-                pc,
-                pipe,
-                profile,
-                stage="fine",
-                cam_type="dynerf",
-                workload_name="flame_steak",
-                iteration=14000,
-            ),
-        )
-        module._test_torch.cuda.capability = (8, 6)
-        module._test_torch.cuda.device_name = "NVIDIA GeForce RTX 3090"
-        self.assertIn(
-            "RTX A6000",
-            module.tacker_support_reason(
-                pc,
-                pipe,
-                profile,
-                stage="fine",
-                cam_type="dynerf",
-                workload_name="flame_steak",
-                iteration=14000,
-            ),
-        )
-
-    def test_runtime_accepts_other_workloads_but_measurements_require_an_exact_match(self):
-        module = _load_module(available=True, grad_enabled=False)
-        profile = _valid_profile(module)
+    def test_measurement_requires_exact_workload(self):
+        module = _load_module()
+        profile = _template_profile(module)
         manifest = profile["manifest"]
         matching = dict(workload_name=manifest["workload"], iteration=manifest["iteration"],
                         gaussian_count=manifest["gaussian_count"])
         validate = module.layers.profiles.validate_profile_workload
         validate(profile, **matching)
-        pc = _exact_model(training=False)
-        for change, field in (({"workload_name": None}, "workload"),
-                              ({"workload_name": "another_scene"}, "workload"),
-                              ({"iteration": 7000}, "iteration"),
-                              ({"gaussian_count": 1234}, "gaussian_count")):
-            with self.subTest(change=change):
-                actual = dict(matching, **change)
-                pc.get_xyz = FakeTensor(shape=(actual["gaussian_count"], 3))
-                renderer = module.TackerRenderer(
-                    pc, types.SimpleNamespace(), FakeTensor(), cam_type="dynerf",
-                    profile_override=profile, workload_name=actual["workload_name"],
-                    iteration=actual["iteration"],
-                )
-                self.assertIsNone(renderer.fallback_reason)
-                with self.assertRaisesRegex(ValueError, field):
-                    validate(profile, **actual)
-        pc.get_xyz = FakeTensor(shape=(0, 3))
-        self.assertIn("nonempty", renderer.fallback_reason)
+        for field, change in (("workload_name", "another_scene"), ("iteration", 7000), ("gaussian_count", 1234)):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate(profile, **dict(matching, **{field: change}))
 
     def test_measurement_resolution_check_covers_every_view(self):
         module = _load_module()
@@ -1556,401 +1370,8 @@ class SupportGateContractTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "view 1 is 800x800"):
             validate([matching, mismatch], profile)
 
-    def test_legacy_capability_identity_and_resources_fail_closed(self):
-        module = _load_module(available=True, grad_enabled=False)
-        pc = _exact_model(training=False)
-        pipe = types.SimpleNamespace(
-            debug=False,
-            compute_cov3D_python=False,
-            convert_SHs_python=False,
-        )
-        profile = _valid_profile(module)
-        common = {
-            "stage": "fine",
-            "cam_type": "dynerf",
-            "workload_name": "flame_steak",
-            "iteration": 14000,
-        }
-
-        selected = module.selected_tacker_candidate(profile)
-        selected["resources"]["optional_build_diagnostic"] = None
-        profile["profile_sha256"] = module.profile_sha256(profile)
-        self.assertIsNone(
-            module.tacker_support_reason(pc, pipe, profile, **common)
-        )
-        for field, replacement in (
-            ("mixed_symbol", "wrong_symbol"),
-            ("mixed_manifest_sha256", "f" * 64),
-            ("head_manifest_sha256", "f" * 64),
-        ):
-            capabilities = dict(module._test_capabilities)
-            capabilities[field] = replacement
-            with self.subTest(capability=field), mock.patch.object(
-                module.layers.support, "_query_rasterizer_capabilities", return_value=capabilities
-            ):
-                self.assertIn(
-                    field,
-                    module.tacker_support_reason(pc, pipe, profile, **common),
-                )
-
-        resource_cases = []
-        changed = module._test_resource_requirements(1, 1)
-        changed["registers_per_thread"] = 33
-        resource_cases.append((changed, "registers_per_thread changed"))
-        zero = module._test_resource_requirements(1, 1)
-        zero["active_blocks_per_multiprocessor"] = 0
-        zero["occupancy"] = 0.0
-        resource_cases.append((zero, "zero runtime occupancy"))
-        too_large = module._test_resource_requirements(1, 1)
-        too_large["kernel_max_threads_per_block"] = 383
-        resource_cases.append((too_large, "compiled maximum thread count"))
-        unsupported = module._test_resource_requirements(1, 1)
-        unsupported["launch_supported"] = False
-        resource_cases.append((unsupported, "not launch-supported"))
-        for resources, message in resource_cases:
-            with self.subTest(resource=message), mock.patch.object(
-                module.layers.support,
-                "_query_rasterizer_variant_resources",
-                return_value=resources,
-            ):
-                self.assertIn(
-                    message,
-                    module.tacker_support_reason(pc, pipe, profile, **common),
-                )
-
-    def test_qualification_skips_only_measured_admission(self):
-        module = _load_module(available=True, grad_enabled=False)
-        pc = _exact_model(training=False)
-        pipe = types.SimpleNamespace(
-            debug=False,
-            compute_cov3D_python=False,
-            convert_SHs_python=False,
-        )
-        candidate = _template_profile(module)
-        common = {
-            "stage": "fine",
-            "cam_type": "dynerf",
-            "workload_name": "flame_steak",
-            "iteration": 14000,
-        }
-
-        self.assertEqual(
-            module.tacker_support_reason(pc, pipe, candidate, **common),
-            "Tacker profile deployment is disabled",
-        )
-        selected = module.selected_tacker_candidate(candidate)
-        selected["resources"] = {
-            "block_threads": 384,
-            "registers_per_thread": 32,
-            "static_shared_memory_bytes": 0,
-            "max_threads_per_block": 1024,
-            "active_blocks_per_sm": 1,
-            "occupancy": 0.5,
-        }
-        for index, profile_candidate in enumerate(candidate["candidates"]):
-            if profile_candidate["variant_id"] == selected["variant_id"]:
-                candidate["candidates"][index] = selected
-                break
-        candidate["profile_sha256"] = module.profile_sha256(candidate)
-        self.assertIsNone(
-            module.tacker_support_reason(
-                pc,
-                pipe,
-                candidate,
-                qualification_mode=True,
-                **common
-            )
-        )
-
-        bad = deepcopy(candidate)
-        bad["manifest"]["pair_key"] = "wrong"
-        self.assertIn(
-            "qualification profile",
-            module.tacker_support_reason(
-                pc,
-                pipe,
-                bad,
-                qualification_mode=True,
-                **common
-            ),
-        )
-
-
-class SplitHeadContractTest(unittest.TestCase):
-    def test_selected_linear_is_not_repeated_and_physical_output_enters_suffix(self):
-        module = _load_module(available=True, grad_enabled=False)
-        log = []
-        selected = Linear(
-            128,
-            128,
-            value_fn=lambda _value: (_ for _ in ()).throw(
-                AssertionError("selected Linear was executed by Python")
-            ),
-            log=log,
-            label="selected",
-        )
-        suffix = Linear(
-            128,
-            3,
-            value_fn=lambda value: value + 30.0,
-            log=log,
-            label="pos_suffix",
-        )
-        pos_head = Sequential(
-            ReLU(log, "pos_prefix_relu"),
-            selected,
-            ReLU(log, "pos_suffix_relu"),
-            suffix,
-        )
-
-        class OtherHead:
-            def __init__(self, label, value):
-                self.label = label
-                self.value = value
-
-            def __call__(self, _hidden):
-                log.append((self.label, self.value))
-                return FakeTensor(self.value, (2, 1), "float32")
-
-        class StaticMask:
-            def __call__(self, _hidden):
-                return FakeTensor(0.5, (2, 1), "float32")
-
-        args = types.SimpleNamespace(
-            static_mlp=True,
-            empty_voxel=False,
-            no_ds=False,
-            no_dr=False,
-            no_do=False,
-            no_dshs=False,
-            apply_rotation=False,
-        )
-        network = types.SimpleNamespace(
-            args=args,
-            pos_deform=pos_head,
-            scales_deform=OtherHead("scale_head", 4.0),
-            rotations_deform=OtherHead("rotation_head", 5.0),
-            opacity_deform=OtherHead("opacity_head", 7.0),
-            shs_deform=OtherHead("shs_head", 8.0),
-            static_mlp=StaticMask(),
-            query_time=lambda *_args: FakeTensor(10.0, (2, 128), "float32"),
-        )
-        deformation = types.SimpleNamespace(
-            deformation_net=network,
-            pos_poc=FakeTensor(),
-            rotation_scaling_poc=FakeTensor(),
-        )
-        pc = types.SimpleNamespace(
-            _deformation=deformation,
-            scaling_activation=lambda value: value,
-            rotation_activation=lambda value: value,
-            opacity_activation=lambda value: value,
-        )
-        context = types.SimpleNamespace(
-            means3D=FakeTensor(2.0, (2, 3)),
-            scales=FakeTensor(3.0, (2, 3)),
-            rotations=FakeTensor(4.0, (2, 4)),
-            opacity=FakeTensor(6.0, (2, 1)),
-            shs=FakeTensor(8.0, (2, 16, 3)),
-            timestamp=FakeTensor(0.25, (2, 1)),
-        )
-        deform_stream = module._test_torch.cuda.Stream(device="cuda:0")
-        prefix_ready = FakeEvent("prefix_ready", log)
-        weight = FakeTensor(1.0, (128, 128), "float16")
-        bias = FakeTensor(0.0, (128,), "float32")
-
-        with mock.patch.object(module.layers.legacy.heads_v1_v2, "_poc_fre", side_effect=lambda value, _poc: value):
-            task = module.prepare_pos_head_task(
-                context,
-                pc,
-                deform_stream,
-                head_weight=weight,
-                head_bias=bias,
-                prefix_ready=prefix_ready,
-            )
-        self.assertEqual(selected.calls, 0)
-        prefix_index = log.index(("event", "prefix_ready", deform_stream.name))
-        self.assertLess(prefix_index, log.index(("scale_head", 4.0)))
-
-        physical_output = FakeTensor(70.0, (2, 128), "float32")
-        state = module.finish_pos_head_task(task, pc, physical_output)
-
-        self.assertEqual(selected.calls, 0)
-        self.assertIn(("pos_suffix", 70.0), log)
-        self.assertEqual(state.means3D.value, 101.0)  # 2*0.5 + (70+30)
-        self.assertEqual(state.scales.value, 5.5)  # 3*0.5 + 4
-        self.assertEqual(state.rotations.value, 9.0)  # rotation has no mask
-        self.assertEqual(state.opacities.value, 10.0)  # 6*0.5 + 7
-        self.assertEqual(state.shs.value, 12.0)  # 8*0.5 + 8
-
-    def test_physical_binding_adapter_uses_the_fixed_keyword_abi(self):
-        module = _load_module()
-        captured = {}
-
-        class Rasterizer:
-            def forward_with_head(self, **kwargs):
-                captured.update(kwargs)
-                return "image", "radii", "depth", "head"
-
-        context = types.SimpleNamespace(
-            rasterizer=Rasterizer(),
-            means2D="means2d",
-            colors_precomp=None,
-            cov3D_precomp=None,
-        )
-        state = GaussianRenderState(
-            means3D="means3d",
-            scales="scales",
-            rotations="rotations",
-            opacities="opacity",
-            shs="shs",
-        )
-        task = types.SimpleNamespace(
-            head_input="head_input",
-            head_weight="head_weight",
-            head_bias="head_bias",
-        )
-
-        outputs = module._forward_with_head(context, state, task, 17)
-
-        self.assertEqual(outputs, ("image", "radii", "depth", "head"))
-        self.assertEqual(
-            captured,
-            {
-                "means3D": "means3d",
-                "means2D": "means2d",
-                "opacities": "opacity",
-                "head_input": "head_input",
-                "head_weight": "head_weight",
-                "head_bias": "head_bias",
-                "shs": "shs",
-                "colors_precomp": None,
-                "scales": "scales",
-                "rotations": "rotations",
-                "cov3D_precomp": None,
-                "persistent_blocks": 17,
-            },
-        )
-
 
 class PipelineOrderingContractTest(unittest.TestCase):
-    def test_two_frame_submission_is_d0_prefix1_mixed_suffix1_r1(self):
-        module = _load_module(available=True, grad_enabled=False)
-        operations = []
-        pc = _exact_model(training=False)
-        pipe = types.SimpleNamespace(
-            debug=False,
-            compute_cov3D_python=False,
-            convert_SHs_python=False,
-        )
-
-        class Context:
-            def __init__(self, view):
-                self.viewpoint_camera = view.name
-                self.screenspace_points = FakeTensor(name="screen" + view.name)
-                self.rasterizer = object()
-
-        class Task:
-            def __init__(self, context, prefix_ready):
-                self.context = context
-                self.prefix_ready = prefix_ready
-                self.head_input = FakeTensor(name="head_input" + context.viewpoint_camera)
-                self.head_weight = FakeTensor(shape=(128, 128))
-                self.head_bias = FakeTensor(shape=(128,))
-                self.head_output = None
-
-            def record_stream(self, _stream):
-                pass
-
-        def prepare(view, *_args, **_kwargs):
-            return Context(view)
-
-        def full_deform(context, _pc, stage="fine"):
-            del stage
-            operations.append("D" + context.viewpoint_camera)
-            tensor = FakeTensor(name="state" + context.viewpoint_camera)
-            return GaussianRenderState(tensor, tensor, tensor, tensor, tensor)
-
-        def prefix(context, _pc, _stream, **kwargs):
-            operations.append("prefix" + context.viewpoint_camera)
-            kwargs["prefix_ready"].record(module._test_torch.cuda.current)
-            return Task(context, kwargs["prefix_ready"])
-
-        def mixed(context, _state, task, _persistent):
-            operations.append(
-                "R{}+H{}".format(
-                    context.viewpoint_camera,
-                    task.context.viewpoint_camera,
-                )
-            )
-            tensor = FakeTensor(name="mixed" + context.viewpoint_camera)
-            return tensor, FakeTensor(1), tensor, FakeTensor(9, (2, 128), "float32")
-
-        def suffix(task, _pc, head_output):
-            operations.append("suffix" + task.context.viewpoint_camera)
-            self_value = head_output
-            return GaussianRenderState(
-                self_value, self_value, self_value, self_value, self_value
-            )
-
-        def solo(context, _state):
-            operations.append("R" + context.viewpoint_camera)
-            tensor = FakeTensor(name="solo" + context.viewpoint_camera)
-            return RenderResult(tensor, tensor, FakeTensor(1), FakeTensor(1), tensor)
-
-        with mock.patch.object(module.layers.scheduler, "tacker_support_reason", return_value=None), mock.patch.object(
-            module.layers.legacy.heads_v1_v2, "_cache_pos_head_parameters", return_value=(FakeTensor(), FakeTensor())
-        ), mock.patch.object(
-            module.layers.deformation_schedule, "prepare_render_context", side_effect=prepare
-        ), mock.patch.object(
-            module.layers.deformation_schedule, "deform_for_render", side_effect=full_deform
-        ), mock.patch.object(
-            module.layers.legacy.heads_v1_v2, "prepare_pos_head_task", side_effect=prefix
-        ), mock.patch.object(
-            module.layers.legacy.heads_v1_v2, "_forward_with_head", side_effect=mixed
-        ), mock.patch.object(
-            module.layers.legacy.heads_v1_v2, "finish_pos_head_task", side_effect=suffix
-        ), mock.patch.object(
-            module.layers.legacy.scheduler, "rasterize_state", side_effect=solo
-        ):
-            renderer = module.TackerRenderer(
-                pc,
-                pipe,
-                bg_color=FakeTensor(),
-                cam_type="dynerf",
-                profile_override=_template_profile(module),
-                workload_name="flame_steak",
-                iteration=14000,
-                qualification_mode=True,
-            )
-            # Neither frame has the profile resolution, and the second also
-            # differs from the first. Both should use the mixed sequence.
-            views = [
-                types.SimpleNamespace(name="0", image_width=800, image_height=800),
-                types.SimpleNamespace(name="1", image_width=676, image_height=507),
-            ]
-            outputs = list(renderer.render_sequence(iter(views)))
-
-        weights, biases = renderer.cached_head_parameters
-        self.assertIs(renderer.head_weight, weights[0])
-        self.assertIs(renderer.head_bias, biases[0])
-        self.assertEqual(len(outputs), 2)
-        self.assertEqual(
-            operations,
-            ["D0", "prefix1", "R0+H1", "suffix1", "R1"],
-        )
-        self.assertTrue(renderer.last_used_tacker)
-        self.assertIsNone(renderer.last_fallback_reason)
-        self.assertTrue(renderer.last_qualification_mode)
-        self.assertEqual(renderer.actual_execution_mode, "tacker")
-
-        renderer.synchronize()
-        synchronized = [
-            entry[1]
-            for entry in module._test_log
-            if entry[0] == "synchronize"
-        ]
-        self.assertEqual(synchronized, ["private0", "private1", "consumer"])
 
     def test_admission_failure_delegates_and_reports_reason(self):
         module = _load_module(available=False, grad_enabled=False)
@@ -1978,8 +1399,6 @@ class PipelineOrderingContractTest(unittest.TestCase):
         reason = "measured profile did not pass admission"
         with mock.patch.object(module.layers.scheduler, "TwoStreamRenderer", Fallback), mock.patch.object(
             module.layers.scheduler, "tacker_support_reason", return_value=reason
-        ), mock.patch.object(
-            module.layers.legacy.scheduler, "_cache_pos_head_parameters", return_value=(FakeTensor(), FakeTensor())
         ):
             renderer = module.TackerRenderer(
                 pc,
@@ -2000,26 +1419,17 @@ class PipelineOrderingContractTest(unittest.TestCase):
         renderer.synchronize()
         self.assertEqual(renderer._fallback_renderer.synchronize_calls, 1)
 
-    def test_omitted_profile_delegates_without_reading_a_local_template(self):
-        module = _load_module(available=False, grad_enabled=False)
-        weight, bias = FakeTensor(), FakeTensor()
-        with mock.patch.object(module.layers.profiles, "_stable_profile_bytes") as read, mock.patch.object(
-            module.layers.legacy.scheduler, "_cache_pos_head_parameters", return_value=(weight, bias)
-        ):
-            renderer = module.TackerRenderer(
-                _exact_model(), types.SimpleNamespace(), bg_color=FakeTensor(), cam_type="dynerf"
-            )
-            outputs = list(renderer.render_sequence(iter(("0", "1"))))
+    def test_omitted_profile_delegates_without_caching(self):
+        module = _load_module(available=True)
+        with mock.patch.object(module.layers.profiles, "_stable_profile_bytes") as read:
+            renderer = module.TackerRenderer(_exact_model(), types.SimpleNamespace(), FakeTensor())
+            outputs = list(renderer.render_sequence(("0", "1")))
             read.assert_not_called()
-        self.assertIs(renderer.head_weight, weight)
-        self.assertIs(renderer.head_bias, bias)
-        self.assertEqual(renderer.cached_head_parameters, ((weight,), (bias,)))
+        self.assertIsNone(renderer.cached_mlp_parameters)
+        self.assertIsNone(renderer._cache_ready)
+        self.assertIsNone(renderer.partition)
         self.assertEqual(outputs, [{"two_stream": "0"}, {"two_stream": "1"}])
         self.assertIn("explicit Tacker profile is required", renderer.last_fallback_reason)
-        self.assertFalse(renderer.last_used_tacker)
-        self.assertIsNone(renderer.profile)
-        self.assertIsNone(renderer.profile_file_sha256)
-        self.assertIsNone(renderer.profile_source_path)
 
     def test_missing_profile_delegates_with_a_visible_profile_reason(self):
         module = _load_module(available=False, grad_enabled=False)
@@ -2029,11 +1439,7 @@ class PipelineOrderingContractTest(unittest.TestCase):
             compute_cov3D_python=False,
             convert_SHs_python=False,
         )
-        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
-            module.layers.legacy.scheduler,
-            "_cache_pos_head_parameters",
-            return_value=(FakeTensor(), FakeTensor()),
-        ):
+        with tempfile.TemporaryDirectory() as directory:
             missing = Path(directory) / "missing-profile.json"
             renderer = module.TackerRenderer(
                 pc,
@@ -2041,8 +1447,6 @@ class PipelineOrderingContractTest(unittest.TestCase):
                 bg_color=FakeTensor(),
                 cam_type="dynerf",
                 profile_path=missing,
-                workload_name="flame_steak",
-                iteration=14000,
             )
             outputs = list(renderer.render_sequence(iter(("0", "1"))))
 
@@ -2068,10 +1472,6 @@ class PipelineOrderingContractTest(unittest.TestCase):
             module.layers.profiles,
             "load_tacker_profile_snapshot",
             side_effect=AssertionError("profile path was reopened"),
-        ), mock.patch.object(
-            module.layers.legacy.scheduler,
-            "_cache_pos_head_parameters",
-            return_value=(FakeTensor(), FakeTensor()),
         ):
             renderer = module.TackerRenderer(
                 pc,
@@ -2079,8 +1479,6 @@ class PipelineOrderingContractTest(unittest.TestCase):
                 bg_color=FakeTensor(),
                 cam_type="dynerf",
                 profile_snapshot_error=sealed_error,
-                workload_name="flame_steak",
-                iteration=14000,
             )
             outputs = list(renderer.render_sequence(iter(("0", "1"))))
 
@@ -2096,24 +1494,15 @@ class PipelineOrderingContractTest(unittest.TestCase):
             compute_cov3D_python=False,
             convert_SHs_python=False,
         )
-        with mock.patch.object(
-            module.layers.legacy.scheduler, "_cache_pos_head_parameters", return_value=(FakeTensor(), FakeTensor())
-        ):
-            renderer = module.TackerRenderer(
-                pc,
-                pipe,
-                bg_color=FakeTensor(),
-                cam_type="dynerf",
-                workload_name="flame_steak",
-                iteration=14000,
-                qualification_mode=True,
-            )
+        renderer = module.TackerRenderer(
+            pc, pipe, FakeTensor(), cam_type="dynerf", qualification_mode=True
+        )
 
         self.assertIn("explicit profile_override", renderer.fallback_reason)
         self.assertFalse(renderer.last_qualification_mode)
         self.assertEqual(renderer.actual_execution_mode, "not_run")
         renderer.synchronize()
-        self.assertIn(("synchronize_event", "event0"), module._test_log)
+        self.assertIsNone(renderer._cache_ready)
 
 
 if __name__ == "__main__":

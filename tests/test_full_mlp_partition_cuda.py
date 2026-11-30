@@ -1,16 +1,8 @@
-"""End-to-end CUDA boundary test for ``FullMlpPartition``.
-
-Run this test only after rebuilding the rasterizer with mixed ABI v5.  The
-CPU-only contract tests cover scheduler accounting; this file verifies that
-the real partition crosses both CUDA streams without falling back to any
-Python MLP layer.
-"""
+"""CUDA checks for the v13 Graph prefix, split raster and five deformation outputs."""
 
 import math
-import os
 import types
 import unittest
-from unittest.mock import patch
 
 try:
     import torch
@@ -20,14 +12,17 @@ try:
         GaussianRasterizer,
     )
     from gaussian_renderer import GaussianRenderState
-    from gaussian_renderer import tacker_pipeline
+    from gaussian_renderer.tacker.contracts import HEAD_MODULES, HEAD_ORDER
+    from gaussian_renderer.tacker.mlp_contracts import full_mlp_overlap_graph_candidate_contract, fusion_variant_from_candidate
+    from gaussian_renderer.tacker.overlap_v13 import FullMlpOverlapGraphPartition
+    from gaussian_renderer.tacker.support import _query_rasterizer_capabilities
+    from gaussian_renderer.tacker.tensor_tail import _forward_prepared_with_deform_mlp
 except (ImportError, OSError):
     torch = None
     nn = None
     GaussianRasterizationSettings = None
     GaussianRasterizer = None
     GaussianRenderState = None
-    tacker_pipeline = None
 
 
 WIDTHS = (3, 3, 4, 1, 48)
@@ -38,14 +33,24 @@ def _full_mlp_available():
     if torch is None or not torch.cuda.is_available():
         return False
     try:
-        capabilities = tacker_pipeline._query_rasterizer_capabilities()
+        capabilities = _query_rasterizer_capabilities()
     except Exception:
         return False
-    return (
-        capabilities.get("mixed_render_deform_mlp_abi") == 5
-        and capabilities.get("mixed_deform_mlp_family")
-        == tacker_pipeline.FULL_MLP_ABI_FAMILY
+    return capabilities.get("mixed_render_deform_mlp_tensor_tail_split_raster_abi") == 12
+
+
+def _partition(persistent_blocks=0):
+    candidate = full_mlp_overlap_graph_candidate_contract(
+        "graph_pb{}".format(persistent_blocks), persistent_blocks=persistent_blocks
     )
+    return FullMlpOverlapGraphPartition(fusion_variant_from_candidate(candidate))
+
+
+def _prepare_graph(partition, context, pc, stream, cached, ready=None):
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = partition.create_prefix_graph(context, pc, stream)
+    task = partition.prepare_graph(context, pc, stream, cached, graph, ready)
+    return graph, task
 
 
 if nn is not None:
@@ -74,6 +79,9 @@ if nn is not None:
             if timestamp.shape != (points.shape[0], 1):
                 raise ValueError("timestamp shape changed")
             return self.features
+
+        def forward_cuda_graph(self, points, timestamp):
+            return self.forward(points, timestamp).clone()
 
 
     class CapturableGrid(nn.Module):
@@ -124,10 +132,10 @@ def _make_model(rows):
     )
     network.grid = FixedGrid(randn(rows, 32))
     network.feature_out = nn.Sequential(CountingLinear(32, 128))
-    for head_name, width in zip(tacker_pipeline.HEAD_ORDER, WIDTHS):
+    for head_name, width in zip(HEAD_ORDER, WIDTHS):
         setattr(
             network,
-            tacker_pipeline.HEAD_MODULES[head_name],
+            HEAD_MODULES[head_name],
             _make_head(width),
         )
     network.cuda()
@@ -137,8 +145,8 @@ def _make_model(rows):
             randn(128, 32) / math.sqrt(32)
         )
         network.feature_out[0].bias.copy_(randn(128) * 0.1)
-        for head_name in tacker_pipeline.HEAD_ORDER:
-            head = getattr(network, tacker_pipeline.HEAD_MODULES[head_name])
+        for head_name in HEAD_ORDER:
+            head = getattr(network, HEAD_MODULES[head_name])
             head[1].weight.copy_(randn(128, 128) / math.sqrt(128))
             head[1].bias.copy_(randn(128) * 0.1)
             head[3].weight.copy_(
@@ -263,14 +271,14 @@ def _reference(features, cached):
         hidden = torch.relu(
             activated @ first_weights[index].float().t()
             + first_biases[index]
-        )
+        ).half().float()
         lo, hi = OFFSETS[index : index + 2]
-        outputs.append(hidden @ tails[lo:hi].t() + tail_biases[lo:hi])
+        outputs.append(hidden @ tails[lo:hi].half().float().t() + tail_biases[lo:hi])
     return tuple(outputs)
 
 
 @unittest.skipUnless(
-    _full_mlp_available(), "mixed full-deform CUDA ABI v5 required"
+    _full_mlp_available(), "v13 split-raster CUDA ABI v12 required"
 )
 class FullMlpPartitionCudaTest(unittest.TestCase):
     def setUp(self):
@@ -290,18 +298,7 @@ class FullMlpPartitionCudaTest(unittest.TestCase):
 
         for persistent_blocks in (0, 2):
             with self.subTest(persistent_blocks=persistent_blocks), torch.no_grad():
-                variant = tacker_pipeline.FusionVariant(
-                    variant_id="cuda_full_mlp_pb{}".format(persistent_blocks),
-                    selected_heads=tacker_pipeline.HEAD_ORDER,
-                    worker_groups=1,
-                    persistent_blocks=persistent_blocks,
-                    abi_version=5,
-                    cuda_symbol="tacker_mix_render_deform_mlp_v5",
-                    physical_cta_threads=384,
-                    backend=tacker_pipeline.FULL_MLP_BACKEND,
-                    family=tacker_pipeline.FULL_MLP_ABI_FAMILY,
-                )
-                partition = tacker_pipeline.FullMlpPartition(variant)
+                partition = _partition(persistent_blocks)
                 cached = partition.cache_parameters(pc)
                 cache_ready = torch.cuda.Event(blocking=False)
                 cache_ready.record(torch.cuda.current_stream())
@@ -310,19 +307,13 @@ class FullMlpPartitionCudaTest(unittest.TestCase):
                 mixed_done = torch.cuda.Event(blocking=False)
                 suffix_ready = torch.cuda.Event(blocking=False)
 
-                task = partition.prepare(
-                    deform_context,
-                    pc,
-                    deform_stream,
-                    cached,
-                    prefix_ready,
-                )
+                graph, task = _prepare_graph(partition, deform_context, pc, deform_stream, cached, prefix_ready)
+                capture_calls = network.grid.forward_calls
                 with torch.cuda.stream(raster_stream):
                     raster_stream.wait_event(cache_ready)
+                    prepared = partition.prepare_raster(raster_context, raster_state)
                     raster_stream.wait_event(prefix_ready)
-                    mixed = partition.launch_mixed(
-                        raster_context, raster_state, task
-                    )
+                    mixed = partition.launch_prepared_mixed(raster_context, prepared, task, raster_start=0)
                     result, outputs = partition.result_from_mixed(
                         raster_context, mixed
                     )
@@ -335,16 +326,7 @@ class FullMlpPartitionCudaTest(unittest.TestCase):
                 torch.cuda.current_stream().wait_event(suffix_ready)
                 torch.cuda.synchronize()
 
-                self.assertEqual(
-                    tuple(task.full_mlp_outputs), tacker_pipeline.HEAD_ORDER
-                )
-                for head_name, output in zip(
-                    tacker_pipeline.HEAD_ORDER, outputs
-                ):
-                    self.assertEqual(
-                        task.full_mlp_outputs[head_name].data_ptr(),
-                        output.data_ptr(),
-                    )
+                self.assertEqual(network.grid.forward_calls, capture_calls)
                 self.assertEqual(result.render.shape, (3, 16, 16))
                 for actual, reference in zip(outputs, expected):
                     torch.testing.assert_close(
@@ -381,10 +363,9 @@ class FullMlpPartitionCudaTest(unittest.TestCase):
                     rtol=2e-3,
                 )
 
-        self.assertEqual(network.grid.forward_calls, 2)
         self.assertEqual(network.feature_out[0].forward_calls, 0)
-        for head_name in tacker_pipeline.HEAD_ORDER:
-            head = getattr(network, tacker_pipeline.HEAD_MODULES[head_name])
+        for head_name in HEAD_ORDER:
+            head = getattr(network, HEAD_MODULES[head_name])
             self.assertEqual(head[1].forward_calls, 0)
             self.assertEqual(head[3].forward_calls, 0)
 
@@ -393,19 +374,14 @@ class FullMlpPartitionCudaTest(unittest.TestCase):
         # passes per CTA when the mixed kernel starts at Raster tile zero.
         pc, _, raw = _make_model(161)
         context, state = _make_visible_raster_context()
-        variant = tacker_pipeline.FusionVariant(
-            variant_id="small_raster_v12", selected_heads=tacker_pipeline.HEAD_ORDER,
-            worker_groups=1, persistent_blocks=0, abi_version=5,
-            cuda_symbol="tacker_mix_render_deform_mlp_v5", physical_cta_threads=384,
-            backend=tacker_pipeline.FULL_MLP_BACKEND, family=tacker_pipeline.FULL_MLP_ABI_FAMILY,
-        )
-        overlap = tacker_pipeline.FullMlpOverlapPartition(variant)
-        with torch.no_grad(), patch.dict(os.environ, {"TACKER_EXPERIMENTAL_MIXED_TENSOR_TAIL_V12": "1"}):
+        overlap = _partition()
+        with torch.no_grad():
             cached = overlap.cache_parameters(pc)
-            task = overlap.prepare(_make_deform_context(raw), pc, torch.cuda.current_stream(), cached, None)
+            graph, task = _prepare_graph(overlap, _make_deform_context(raw), pc, torch.cuda.Stream(), cached)
+            torch.cuda.current_stream().wait_event(task.prefix_ready)
             # Two persistent CTAs already used grid-stride iteration on the old binary.
             prepared = overlap.prepare_raster(context, state)
-            expected = tacker_pipeline._forward_prepared_with_deform_mlp(
+            expected = _forward_prepared_with_deform_mlp(
                 context, prepared, task, persistent_blocks=2, raster_start=0
             )
             prepared = overlap.prepare_raster(context, state)
@@ -413,48 +389,22 @@ class FullMlpPartitionCudaTest(unittest.TestCase):
             for result, reference in zip((*actual[:3], *actual[3]), (*expected[:3], *expected[3])):
                 torch.testing.assert_close(result, reference, atol=0, rtol=0)
 
-    def test_prepared_overlap_matches_legacy_v5_and_solo_raster(self):
+    def test_prepared_overlap_matches_reference_mlp_and_solo_raster(self):
         rows = 33
         pc, network, raw = _make_model(rows)
         deform_context = _make_deform_context(raw)
         raster_context, raster_state = _make_visible_raster_context()
-        variant = tacker_pipeline.FusionVariant(
-            variant_id="cuda_full_mlp_overlap",
-            selected_heads=tacker_pipeline.HEAD_ORDER,
-            worker_groups=1,
-            persistent_blocks=0,
-            abi_version=5,
-            cuda_symbol="tacker_mix_render_deform_mlp_v5",
-            physical_cta_threads=384,
-            backend=tacker_pipeline.FULL_MLP_BACKEND,
-            family=tacker_pipeline.FULL_MLP_ABI_FAMILY,
-        )
-        legacy = tacker_pipeline.FullMlpPartition(variant)
-        overlap = tacker_pipeline.FullMlpOverlapPartition(variant)
-
+        overlap = _partition()
         with torch.no_grad():
-            cached = legacy.cache_parameters(pc)
-            legacy_task = legacy.prepare(
-                deform_context,
-                pc,
-                torch.cuda.current_stream(),
-                cached,
-                None,
-            )
-            overlap_task = overlap.prepare(
-                deform_context,
-                pc,
-                torch.cuda.current_stream(),
-                cached,
-                None,
-            )
-            legacy_mixed = legacy.launch_mixed(
-                raster_context, raster_state, legacy_task
-            )
+            cached = overlap.cache_parameters(pc)
+            graph, task = _prepare_graph(overlap, deform_context, pc, torch.cuda.Stream(), cached)
+            torch.cuda.current_stream().wait_event(task.prefix_ready)
+            expected_heads = _reference(network.grid.features, cached)
             prepared = overlap.prepare_raster(raster_context, raster_state)
-            split_mixed = overlap.launch_prepared_mixed(
-                raster_context, prepared, overlap_task
-            )
+            split = overlap.split_raster_tile(raster_context, prepared, task)
+            self.assertGreater(split, 0)
+            overlap.launch_prepared_raster_prefix(raster_context, prepared, split)
+            split_mixed = overlap.launch_prepared_mixed(raster_context, prepared, task, raster_start=split)
 
             baseline_raster = raster_context.rasterizer(
                 means3D=raster_state.means3D,
@@ -472,9 +422,9 @@ class FullMlpPartitionCudaTest(unittest.TestCase):
             )
             torch.cuda.synchronize()
 
-        for actual, expected in zip(split_mixed[:3], legacy_mixed[:3]):
+        for actual, expected in zip(split_mixed[:3], baseline_raster):
             torch.testing.assert_close(actual, expected, atol=0.0, rtol=0.0)
-        for actual, expected in zip(split_mixed[3], legacy_mixed[3]):
+        for actual, expected in zip(split_mixed[3], expected_heads):
             torch.testing.assert_close(actual, expected, atol=5e-4, rtol=2e-3)
         for actual, expected in zip(split_solo, baseline_raster):
             torch.testing.assert_close(actual, expected, atol=0.0, rtol=0.0)
@@ -491,18 +441,7 @@ class FullMlpPartitionCudaTest(unittest.TestCase):
         pc, network, raw = _make_model(rows)
         network.grid = CapturableGrid().cuda()
         first_context = _make_deform_context(raw)
-        variant = tacker_pipeline.FusionVariant(
-            variant_id="cuda_full_mlp_overlap_graph",
-            selected_heads=tacker_pipeline.HEAD_ORDER,
-            worker_groups=1,
-            persistent_blocks=0,
-            abi_version=5,
-            cuda_symbol="tacker_mix_render_deform_mlp_v5",
-            physical_cta_threads=384,
-            backend=tacker_pipeline.FULL_MLP_BACKEND,
-            family=tacker_pipeline.FULL_MLP_ABI_FAMILY,
-        )
-        partition = tacker_pipeline.FullMlpOverlapGraphPartition(variant)
+        partition = _partition()
         cached = partition.cache_parameters(pc)
         stream = torch.cuda.Stream()
 

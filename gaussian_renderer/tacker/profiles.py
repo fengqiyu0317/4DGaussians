@@ -1,4 +1,4 @@
-"""Load and verify legacy and schema-v2 qualification and deployment profiles."""
+"""Load and verify v13 schema-v2 qualification and deployment profiles."""
 
 from copy import deepcopy
 from pathlib import Path
@@ -10,8 +10,6 @@ import stat
 import statistics
 
 from .contracts import (
-    LEGACY_PROFILE_SCHEMA_VERSION,
-    LEGACY_VARIANT_ID,
     PROFILE_SCHEMA_VERSION,
     SELECTION_OBJECTIVE,
     TackerProfileError,
@@ -25,9 +23,7 @@ from .contracts import (
     manifest_sha256,
     profile_sha256,
 )
-from .legacy import heads_v1_v2
-from .legacy.profiles_v1 import _validate_legacy_tacker_profile
-from .registry import PARTITION_KIND_REGISTRY
+from .mlp_contracts import _validate_full_mlp_overlap_graph_v2_candidate
 from .selection import _validate_v2_selection
 
 
@@ -141,24 +137,11 @@ def _validate_v2_candidate(candidate, correctness_limits):
             "candidate {} diagnostics must be null or an object".format(variant_id)
         )
     if execution_mode == "tacker":
-        if candidate.get("partition") is None:
-            heads_v1_v2._validate_pos_l1_v2_candidate(candidate)
-        else:
-            partition = candidate.get("partition")
-            kind = partition.get("kind") if isinstance(partition, dict) else None
-            registration = PARTITION_KIND_REGISTRY.get(kind)
-            if registration is None:
-                raise TackerProfileError(
-                    "candidate {} has an unsupported partition kind {!r}".format(
-                        variant_id, kind
-                    )
-                )
-            registration["validator"](candidate)
+        _validate_full_mlp_overlap_graph_v2_candidate(candidate)
     return candidate
 
 
 def _validate_v2_tacker_profile(profile):
-    _require_exact(profile, "schema_version", PROFILE_SCHEMA_VERSION, "profile")
     _workload_contract(profile.get("workload_key"))
     _require_exact(
         profile, "selection_objective", SELECTION_OBJECTIVE, "profile"
@@ -272,44 +255,26 @@ def _validate_v2_tacker_profile(profile):
 
 
 def validate_tacker_profile(profile):
-    """Validate a schema-v2 profile or a read-only schema-v1 legacy profile."""
+    """Validate the workload, selected Graph candidate and sealed evidence."""
 
     if not isinstance(profile, dict):
         raise TackerProfileError("profile must be a JSON object")
-    version = profile.get("schema_version")
+    _require_exact(profile, "schema_version", PROFILE_SCHEMA_VERSION, "profile")
     try:
         # Python's decoder accepts non-standard NaN/Infinity tokens.  Validate
         # the complete document, including unsealed human-readable fields, so
         # every accepted profile is finite JSON rather than only hashable in
         # the dispatch-relevant subset.
         _canonical_json(profile)
-        if version == LEGACY_PROFILE_SCHEMA_VERSION:
-            return _validate_legacy_tacker_profile(profile)
-        if version == PROFILE_SCHEMA_VERSION:
-            return _validate_v2_tacker_profile(profile)
+        return _validate_v2_tacker_profile(profile)
     except (TypeError, ValueError) as error:
         if isinstance(error, TackerProfileError):
             raise
         raise TackerProfileError("profile contains non-canonical data: {}".format(error))
-    raise TackerProfileError(
-        "profile.schema_version must be {} or read-only legacy {}".format(
-            PROFILE_SCHEMA_VERSION, LEGACY_PROFILE_SCHEMA_VERSION
-        )
-    )
 
 
 def selected_tacker_candidate(profile):
-    """Return the selected physical candidate in either supported schema."""
-
-    if profile.get("schema_version") == LEGACY_PROFILE_SCHEMA_VERSION:
-        candidate = dict(profile["manifest"])
-        candidate.update(
-            {
-                "variant_id": LEGACY_VARIANT_ID,
-                "execution_mode": "tacker",
-            }
-        )
-        return candidate
+    """Look up the selected candidate in the validated profile."""
     selected_variant_id = profile["selected_variant_id"]
     for candidate in profile["candidates"]:
         if candidate["variant_id"] == selected_variant_id:
@@ -453,29 +418,12 @@ def tacker_profile_admission_reason(profile):
 
     Performance selection is already sealed into schema v2.  Runtime does not
     reinterpret Raster slowdown, mixed-leaf savings, or per-frame latency.
-    Schema-v1 profiles keep only their correctness and enabled-state checks.
     """
 
     try:
         validate_tacker_profile(profile)
     except TackerProfileError as error:
         return "invalid Tacker profile: {}".format(error)
-
-    if profile["schema_version"] == LEGACY_PROFILE_SCHEMA_VERSION:
-        admission = profile["admission"]
-        if not admission["enabled"]:
-            return "Tacker profile is disabled"
-        if not admission["valid"]:
-            return "Tacker profile is not marked valid"
-        thresholds = profile["thresholds"]
-        measured = profile["measurements"]
-        if measured["psnr_drop_db"] > thresholds["psnr_drop_db_max"]:
-            return "PSNR drop exceeds the profile threshold"
-        if measured["ssim_drop"] > thresholds["ssim_drop_max"]:
-            return "SSIM drop exceeds the profile threshold"
-        if measured["lpips_increase"] > thresholds["lpips_increase_max"]:
-            return "LPIPS increase exceeds the profile threshold"
-        return None
 
     deployment = profile["deployment"]
     if not deployment["enabled"]:

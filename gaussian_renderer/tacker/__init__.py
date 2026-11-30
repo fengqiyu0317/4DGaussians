@@ -1,1 +1,1 @@
-"""Versioned components of the 4DGaussians Tacker inference pipeline."""
+"""Native v13 Tacker inference and shared full-MLP Graph components."""

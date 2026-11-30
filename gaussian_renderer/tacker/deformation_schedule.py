@@ -62,29 +62,20 @@ class DeformationSchedule:
             slot.state = None
             slot.mixed_outputs = None
             slot.prepared_raster = None
-            if getattr(self.partition, "uses_hexplane_cuda_graph", False):
-                if slot.hexplane_graph is None:
-                    slot.hexplane_graph = self.partition.create_prefix_graph(
-                        slot.context,
-                        self.pc,
-                        stream,
-                    )
-                slot.task = self.partition.prepare_graph(
+            if slot.hexplane_graph is None:
+                slot.hexplane_graph = self.partition.create_prefix_graph(
                     slot.context,
                     self.pc,
                     stream,
-                    self.cached_head_parameters,
-                    slot.hexplane_graph,
-                    slot.prefix_ready,
                 )
-            else:
-                slot.task = self.partition.prepare(
-                    slot.context,
-                    self.pc,
-                    stream,
-                    self.cached_head_parameters,
-                    slot.prefix_ready,
-                )
+            slot.task = self.partition.prepare_graph(
+                slot.context,
+                self.pc,
+                stream,
+                self.cached_mlp_parameters,
+                slot.hexplane_graph,
+                slot.prefix_ready,
+            )
             _record_context_stream(slot.context, stream)
             slot.task.record_stream(stream)
             if (slot.split_profile_prefix_end is not None

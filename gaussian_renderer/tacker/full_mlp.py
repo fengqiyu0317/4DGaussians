@@ -5,15 +5,11 @@ import torch
 from .contracts import (
     HEAD_MODULES,
     HEAD_ORDER,
-    HEAD_OUTPUT_WIDTHS,
-    _backbone_node,
-    _full_head_node,
 )
 from .tasks import (
-    FusionTask,
+    FullMlpTask,
     _normalise_whole_head_outputs,
     _render_state_from_deltas,
-    _result_from_mixed_heads,
 )
 
 
@@ -70,13 +66,12 @@ def _cache_full_mlp_parameters(pc):
 
 def _full_mlp_task_from_prefix(
     context,
-    variant,
     cached_parameters,
     prefix_ready,
     deform_features,
     mask,
 ):
-    """Bind one eager or captured HexPlane result to the unchanged ABI-v5 leaf."""
+    """Bind captured HexPlane features and cached weights to a frame."""
 
     (
         backbone_weight,
@@ -88,26 +83,14 @@ def _full_mlp_task_from_prefix(
     ) = cached_parameters
 
     point_emb = context.means3D
-    task = FusionTask(
-        context=context,
-        variant=variant,
+    return FullMlpTask(
         point_emb=point_emb,
         scales_emb=context.scales,
         rotations_emb=context.rotations,
         opacity_emb=context.opacity,
         shs_emb=context.shs,
-        hidden=None,
         mask=mask,
-        head_inputs=(),
-        head_weights=(),
-        head_biases=(),
-        parallel_outputs={},
         prefix_ready=prefix_ready,
-        skipped_python_nodes=tuple(
-            [_backbone_node()]
-            + [_full_head_node(name) for name in HEAD_ORDER]
-        ),
-        executed_python_nodes=[],
         deform_features=deform_features,
         backbone_weight=backbone_weight,
         backbone_bias=backbone_bias,
@@ -115,10 +98,7 @@ def _full_mlp_task_from_prefix(
         full_first_biases=first_biases,
         full_tail_weights=tail_weights,
         full_tail_biases=tail_biases,
-        output_widths=tuple(HEAD_OUTPUT_WIDTHS[name] for name in HEAD_ORDER),
     )
-    task.assert_selected_nodes_not_executed_by_python()
-    return task
 
 
 def _validate_full_mlp_prefix_inputs(variant, cached_parameters, network):
@@ -158,7 +138,6 @@ def prepare_full_mlp_graph_task(
             mask = torch.ones_like(context.opacity[:, 0]).unsqueeze(-1)
     return _full_mlp_task_from_prefix(
         context,
-        variant,
         cached_parameters,
         prefix_ready,
         deform_features,
@@ -170,29 +149,4 @@ def finish_full_mlp_task(task, pc, head_outputs):
     """Apply residuals to ABI-v5 deltas without re-running any MLP node."""
 
     outputs = _normalise_whole_head_outputs(task, head_outputs)
-    if tuple(outputs) != HEAD_ORDER:
-        raise ValueError("full MLP outputs changed canonical head order")
-    task.mixed_outputs = outputs
-    task.full_mlp_outputs = outputs
-    task.scale_delta = outputs["scales"]
-    task.rotation_delta = outputs["rotations"]
-    task.opacity_delta = outputs["opacity"]
-    task.shs_delta = outputs["shs"]
-    task.assert_selected_nodes_not_executed_by_python()
     return _render_state_from_deltas(task, pc, outputs)
-
-
-class FullMlpPartitionMixin:
-    """Cache full-MLP tensors and convert the five head outputs to render state."""
-
-    def cache_parameters(self, pc):
-        return _cache_full_mlp_parameters(pc)
-
-    def cached_tensors(self, cached):
-        return tuple(cached)
-
-    def result_from_mixed(self, context, mixed_outputs):
-        return _result_from_mixed_heads(context, mixed_outputs, len(HEAD_ORDER))
-
-    def finish(self, task, pc, head_outputs):
-        return finish_full_mlp_task(task, pc, head_outputs)

@@ -5,25 +5,10 @@ import diff_gaussian_rasterization as _rasterizer_module
 
 from .. import GaussianRasterizer
 from .contracts import (
-    FIRST_LINEAR_ABI_FAMILY,
-    FIRST_LINEAR_BACKEND,
     FULL_MLP_ABI_FAMILY,
-    FULL_MLP_BACKEND,
     FULL_MLP_MIXED_ABI_VERSION,
-    FULL_MLP_OVERLAP_GRAPH_PARTITION_KIND,
-    FULL_MLP_OVERLAP_PARTITION_KIND,
-    HEAD_ABI_SHA256,
     HEAD_DISABLE_FLAGS,
-    MIXED_ABI_SHA256,
-    MIXED_MULTI_ABI_VERSION,
-    PACKED_FIRST_LINEAR_ABI_FAMILY,
-    PACKED_FIRST_LINEAR_BACKEND,
-    PACKED_MIXED_ABI_VERSION,
-    PROFILE_SCHEMA_VERSION,
     TackerProfileError,
-    WHOLE_HEAD_ABI_FAMILY,
-    WHOLE_HEAD_BACKEND,
-    WHOLE_HEAD_MIXED_ABI_VERSION,
     _is_finite_number,
 )
 from .profiles import (
@@ -31,7 +16,7 @@ from .profiles import (
     tacker_profile_admission_reason,
     validate_tacker_profile,
 )
-from .registry import fusion_variant_from_candidate
+from .mlp_contracts import fusion_variant_from_candidate
 
 
 def _capability_value(capabilities, name, default=None):
@@ -90,42 +75,15 @@ def _runtime_resource_mapping(value):
     return resources
 
 
-def _query_rasterizer_variant_resources(worker_groups, abi_version=2, family=None):
-    """Return one normalized active-device resource report.
-
-    The compiled extension's raw query supports both the legacy ABI and the
-    multi-head ABI.  Prefer it so C0 is subject to the same launch/occupancy
-    checks as C1/C2.  The normalized v2 wrapper remains a compatibility path
-    for Python packages that expose the public helper but not ``_C``.
-    """
-
+def _query_rasterizer_variant_resources(worker_groups, abi_version, family):
+    """Return the active device's full-MLP resource report."""
     provider = getattr(_rasterizer_module, "tacker_resource_requirements", None)
     if provider is None:
-        backend = getattr(_rasterizer_module, "_C", None)
-        provider = getattr(backend, "tacker_resource_requirements", None)
-    if callable(provider):
-        if family in (
-            PACKED_FIRST_LINEAR_ABI_FAMILY,
-            WHOLE_HEAD_ABI_FAMILY,
-            FULL_MLP_ABI_FAMILY,
-        ):
-            return _runtime_resource_mapping(
-                provider(abi_version, worker_groups, family)
-            )
-        return _runtime_resource_mapping(provider(abi_version, worker_groups))
-
-    if abi_version == MIXED_MULTI_ABI_VERSION:
-        provider = getattr(_rasterizer_module, "tacker_variant_resources", None)
-        if provider is None:
-            backend = getattr(_rasterizer_module, "_C", None)
-            provider = getattr(backend, "tacker_variant_resources", None)
-        if callable(provider):
-            return _runtime_resource_mapping(provider(worker_groups))
-    raise RuntimeError(
-        "rasterizer has no ABI-v{} per-variant resource query".format(
-            abi_version
-        )
-    )
+        extension = getattr(_rasterizer_module, "_C", None)
+        provider = getattr(extension, "tacker_resource_requirements", None)
+    if not callable(provider):
+        raise RuntimeError("rasterizer has no full-MLP resource query")
+    return _runtime_resource_mapping(provider(abi_version, worker_groups, family))
 
 
 def _module_name(module):
@@ -208,7 +166,7 @@ def _full_mlp_structure_reason(network):
 
 
 def _rasterizer_capability_contract_reason(
-    capabilities, selected_candidate, variant, manifest
+    capabilities, selected_candidate, variant, manifest, require_native_raster
 ):
     """Compare the sealed candidate with facts exported by the binary."""
 
@@ -224,9 +182,7 @@ def _rasterizer_capability_contract_reason(
         return "rasterizer compiled commit does not match the sealed profile"
 
     sealed_raster_range = selected_candidate["raster_thread_range_inclusive"]
-    raster_threads = selected_candidate.get(
-        "raster_threads", sealed_raster_range[1] - sealed_raster_range[0] + 1
-    )
+    raster_threads = selected_candidate["raster_threads"]
     if _capability_value(capabilities, "raster_threads", None) != raster_threads:
         return "rasterizer capability raster_threads does not match {}".format(
             raster_threads
@@ -240,260 +196,64 @@ def _rasterizer_capability_contract_reason(
     ):
         return "rasterizer named barrier contract changed"
 
-    expected_mixed_hash = selected_candidate.get(
-        "abi_manifest_sha256", MIXED_ABI_SHA256
-    )
-    if variant.legacy_pos_l1:
-        expected = {
-            "mixed_render_head_abi": 1,
-            "mixed_render_head": True,
-            "mixed_symbol": variant.cuda_symbol,
-            "mixed_threads": variant.physical_cta_threads,
-            "head_threads": 128,
-            "head_thread_base": 256,
-            "head_features": 128,
-            "mixed_manifest_sha256": expected_mixed_hash,
-            "head_manifest_sha256": HEAD_ABI_SHA256,
-        }
-        for key, value in expected.items():
-            if not _capability_matches(
-                _capability_value(capabilities, key, None), value
-            ):
-                return "rasterizer capability {} does not match {}".format(
-                    key, value
-                )
-        expected_head_range = [
-            expected["head_thread_base"],
-            expected["head_thread_base"] + expected["head_threads"] - 1,
-        ]
-        sealed_head_range = selected_candidate.get("head_thread_range_inclusive")
-        if sealed_head_range is None:
-            subgroups = selected_candidate.get("backend_subgroups", ())
-            if len(subgroups) == 1:
-                sealed_head_range = subgroups[0].get("thread_range_inclusive")
-        if sealed_head_range != expected_head_range:
-            return "sealed head thread range disagrees with compiled capabilities"
-        if not callable(getattr(GaussianRasterizer, "forward_with_head", None)):
-            return "GaussianRasterizer.forward_with_head is unavailable"
-        return None
-
-    if variant.backend == FULL_MLP_BACKEND:
-        capability = selected_candidate["capability_requirements"]
-        partition_kind = selected_candidate["partition"]["kind"]
-        overlap_schedule = partition_kind in (
-            FULL_MLP_OVERLAP_PARTITION_KIND,
-            FULL_MLP_OVERLAP_GRAPH_PARTITION_KIND,
-        )
-        graph_schedule = partition_kind == FULL_MLP_OVERLAP_GRAPH_PARTITION_KIND
-        expected = {
-            "resource_query": "tacker_resource_requirements",
-            "resource_query_family_aware": True,
-            "mixed_render_deform_mlp_abi": FULL_MLP_MIXED_ABI_VERSION,
-            "mixed_render_deform_mlp": True,
-            "mixed_deform_mlp_family": FULL_MLP_ABI_FAMILY,
-            "mixed_deform_mlp_symbol": variant.cuda_symbol,
-            "mixed_deform_mlp_manifest": selected_candidate["abi_manifest"],
-            "mixed_deform_mlp_manifest_sha256": expected_mixed_hash,
-            "deform_mlp_manifest_sha256": selected_candidate[
-                "deform_mlp_abi_manifest_sha256"
-            ],
-            "deform_mlp_threads": capability["deform_mlp_threads"],
-            "deform_mlp_named_barrier_id": capability[
-                "deform_mlp_named_barrier_id"
-            ],
-            "deform_mlp_direct_grid_default": capability[
-                "direct_grid_default"
-            ],
-            "supported_backend_families": [
-                FIRST_LINEAR_ABI_FAMILY,
-                PACKED_FIRST_LINEAR_ABI_FAMILY,
-                WHOLE_HEAD_ABI_FAMILY,
-                FULL_MLP_ABI_FAMILY,
-            ],
-            "supported_mixed_abis": [1, 2, 3, 4, 5],
-        }
-        if overlap_schedule:
-            expected["prepared_raster_deform_mlp_overlap"] = True
-        for key, value in expected.items():
-            if not _capability_matches(
-                _capability_value(capabilities, key, None), value
-            ):
-                return "rasterizer capability {} does not match {}".format(
-                    key, value
-                )
-        subgroup = selected_candidate["backend_subgroups"][0]
-        if subgroup["thread_range_inclusive"] != [256, 383]:
-            return "sealed full MLP worker range disagrees with compiled capabilities"
-        if subgroup["named_barrier_ids"] != [
-            capability["deform_mlp_named_barrier_id"]
-        ]:
-            return "sealed full MLP worker barrier contract changed"
-        if overlap_schedule:
-            required_methods = (
-                "prepare_for_deform_mlp_overlap",
-                "render_prepared_with_deform_mlp_overlap",
-                "render_prepared_overlap",
-            )
-            for method_name in required_methods:
-                if not callable(getattr(GaussianRasterizer, method_name, None)):
-                    return "GaussianRasterizer.{} is unavailable".format(
-                        method_name
-                    )
-            if graph_schedule:
-                if not callable(getattr(torch.cuda, "CUDAGraph", None)):
-                    return "torch.cuda.CUDAGraph is unavailable"
-                if not callable(getattr(torch.cuda, "graph", None)):
-                    return "torch.cuda.graph is unavailable"
-        elif not callable(
-            getattr(GaussianRasterizer, "forward_with_deform_mlp", None)
-        ):
-            return "GaussianRasterizer.forward_with_deform_mlp is unavailable"
-        return None
-
-    tensor_contract = selected_candidate["tensor_contract"]
-    max_heads = tensor_contract["max_heads"]
-    worker_threads = selected_candidate["backend_subgroups"][0]["threads"]
+    capability = selected_candidate["capability_requirements"]
     expected = {
-        "head_features": tensor_contract["features"],
-        "max_head_tasks": max_heads,
-        "max_mixed_heads": max_heads,
-        "min_worker_groups": 1,
-        "max_worker_groups": max_heads,
-        "worker_group_threads": worker_threads,
         "resource_query": "tacker_resource_requirements",
+        "resource_query_family_aware": True,
+        "prepared_raster_deform_mlp_overlap": True,
+        "mixed_render_deform_mlp_abi": FULL_MLP_MIXED_ABI_VERSION,
+        "mixed_render_deform_mlp": True,
+        "mixed_deform_mlp_family": FULL_MLP_ABI_FAMILY,
+        "mixed_deform_mlp_symbol": variant.cuda_symbol,
+        "mixed_deform_mlp_manifest": selected_candidate["abi_manifest"],
+        "mixed_deform_mlp_manifest_sha256": selected_candidate["abi_manifest_sha256"],
+        "deform_mlp_manifest_sha256": selected_candidate[
+            "deform_mlp_abi_manifest_sha256"
+        ],
+        "deform_mlp_threads": capability["deform_mlp_threads"],
+        "deform_mlp_named_barrier_id": capability[
+            "deform_mlp_named_barrier_id"
+        ],
+        "deform_mlp_direct_grid_default": capability[
+            "direct_grid_default"
+        ],
     }
-    if variant.backend == FIRST_LINEAR_BACKEND:
-        barriers = selected_candidate["backend_named_barriers"]
-        barrier = barriers[0]
-        expected.update(
-            {
-                "mixed_render_heads_abi": MIXED_MULTI_ABI_VERSION,
-                "mixed_render_heads": True,
-                "mixed_multi_symbol": variant.cuda_symbol,
-                "mixed_multi_manifest_sha256": expected_mixed_hash,
-                "head_multi_manifest_sha256": selected_candidate[
-                    "head_abi_manifest_sha256"
-                ],
-                "head_descriptor_named_barrier_id": barrier["id"],
-            }
-        )
-        required_method = "forward_with_heads"
-    elif variant.backend == PACKED_FIRST_LINEAR_BACKEND:
-        expected.update(
-            {
-                "mixed_render_packed_heads_abi": PACKED_MIXED_ABI_VERSION,
-                "mixed_render_packed_heads": True,
-                "mixed_packed_family": PACKED_FIRST_LINEAR_ABI_FAMILY,
-                "mixed_packed_symbol": variant.cuda_symbol,
-                "mixed_packed_manifest": selected_candidate["abi_manifest"],
-                "mixed_packed_manifest_sha256": expected_mixed_hash,
-                "mixed_packed_head_manifest_sha256": selected_candidate[
-                    "head_abi_manifest_sha256"
-                ],
-                "supported_backend_families": [
-                    FIRST_LINEAR_ABI_FAMILY,
-                    PACKED_FIRST_LINEAR_ABI_FAMILY,
-                    WHOLE_HEAD_ABI_FAMILY,
-                    FULL_MLP_ABI_FAMILY,
-                ],
-                "supported_mixed_abis": [1, 2, 3, 4, 5],
-                "resource_query_family_aware": True,
-            }
-        )
-        required_method = "forward_with_packed_heads"
-    elif variant.backend == WHOLE_HEAD_BACKEND:
-        capability = selected_candidate["capability_requirements"]
-        expected.update(
-            {
-                "mixed_render_whole_heads_abi": WHOLE_HEAD_MIXED_ABI_VERSION,
-                "mixed_render_whole_heads": True,
-                "mixed_whole_family": WHOLE_HEAD_ABI_FAMILY,
-                "mixed_whole_symbol": variant.cuda_symbol,
-                "mixed_whole_manifest": selected_candidate["abi_manifest"],
-                "mixed_whole_manifest_sha256": expected_mixed_hash,
-                "mixed_whole_head_manifest_sha256": selected_candidate[
-                    "head_abi_manifest_sha256"
-                ],
-                "whole_head_tail_features_min": 1,
-                "whole_head_tail_features_max": 128,
-                "whole_head_scratch_bytes_per_worker_group": capability[
-                    "shared_scratch_bytes_per_worker_group"
-                ],
-                "whole_head_named_barriers_per_worker_group": capability[
-                    "named_barriers_per_worker_group"
-                ],
-                "whole_head_barrier_base_id": 2,
-                "whole_head_descriptor_named_barrier_id": capability[
-                    "descriptor_named_barrier_id"
-                ],
-                "supported_backend_families": [
-                    FIRST_LINEAR_ABI_FAMILY,
-                    PACKED_FIRST_LINEAR_ABI_FAMILY,
-                    WHOLE_HEAD_ABI_FAMILY,
-                    FULL_MLP_ABI_FAMILY,
-                ],
-                "supported_mixed_abis": [1, 2, 3, 4, 5],
-                "resource_query_family_aware": True,
-            }
-        )
-        required_method = "forward_with_whole_heads"
-    else:
-        return "selected Tacker partition backend is unsupported"
+    if require_native_raster:
+        expected["mixed_render_deform_mlp_tensor_tail_split_raster_abi"] = 12
+        expected["prepared_raster_deform_mlp_tensor_tail_split_raster_overlap"] = True
     for key, value in expected.items():
         if not _capability_matches(
             _capability_value(capabilities, key, None), value
         ):
-            return "rasterizer capability {} does not match {}".format(key, value)
-
-    supported = _capability_value(capabilities, "supported_worker_groups", None)
-    try:
-        supported = tuple(supported)
-    except TypeError:
-        return "rasterizer supported worker-group contract is invalid"
-    expected_supported = tuple(range(1, max_heads + 1))
-    if supported != expected_supported:
-        return "rasterizer supported worker-group contract changed"
-    if variant.worker_groups not in supported:
-        return "rasterizer does not support the selected worker-group count"
-
-    threads_by_groups = _capability_value(
-        capabilities, "mixed_threads_by_worker_groups", None
-    )
-    if not isinstance(threads_by_groups, dict):
-        try:
-            threads_by_groups = dict(threads_by_groups)
-        except Exception:
-            return "rasterizer mixed thread-count contract is invalid"
-    for worker_groups in expected_supported:
-        expected_threads = raster_threads + worker_groups * worker_threads
-        if not _capability_matches(
-            threads_by_groups.get(worker_groups), expected_threads
-        ):
-            return "rasterizer mixed thread-count contract changed"
-    if threads_by_groups[variant.worker_groups] != variant.physical_cta_threads:
-        return "selected mixed CTA thread count changed"
-
-    if variant.backend == FIRST_LINEAR_BACKEND:
-        expected_participants = worker_threads * variant.worker_groups
-        if barrier["participants"] != expected_participants:
-            return "selected descriptor barrier participant count changed"
-    expected_head_begin = raster_threads
-    for worker_index, subgroup in enumerate(
-        selected_candidate["backend_subgroups"]
+            return "rasterizer capability {} does not match {}".format(
+                key, value
+            )
+    for key, required in (
+        ("supported_backend_families", variant.family),
+        ("supported_mixed_abis", variant.abi_version),
     ):
-        begin = expected_head_begin + worker_index * worker_threads
-        if subgroup["thread_range_inclusive"] != [begin, begin + worker_threads - 1]:
-            return "sealed head worker range disagrees with compiled capabilities"
-        if variant.backend == FIRST_LINEAR_BACKEND:
-            expected_barrier_ids = [barrier["id"]]
-        elif variant.backend == PACKED_FIRST_LINEAR_BACKEND:
-            expected_barrier_ids = []
-        else:
-            expected_barrier_ids = [2 + worker_index, 7]
-        if subgroup["named_barrier_ids"] != expected_barrier_ids:
-            return "sealed head worker barrier contract changed"
-    if not callable(getattr(GaussianRasterizer, required_method, None)):
-        return "GaussianRasterizer.{} is unavailable".format(required_method)
+        supported = _capability_value(capabilities, key)
+        if not isinstance(supported, (list, tuple)) or required not in supported:
+            return f"rasterizer {key} does not include {required}"
+    subgroup = selected_candidate["backend_subgroups"][0]
+    if subgroup["thread_range_inclusive"] != [256, 383]:
+        return "sealed full MLP worker range disagrees with compiled capabilities"
+    if subgroup["named_barrier_ids"] != [
+        capability["deform_mlp_named_barrier_id"]
+    ]:
+        return "sealed full MLP worker barrier contract changed"
+    if require_native_raster:
+        for name in (
+            "prepare_for_deform_mlp_overlap",
+            "render_prepared_raster_fast_range",
+            "render_prepared_with_deform_mlp_tensor_tail_split_raster_overlap",
+            "render_prepared_overlap",
+        ):
+            if not callable(getattr(GaussianRasterizer, name, None)):
+                return f"GaussianRasterizer.{name} is unavailable"
+    for name in ("CUDAGraph", "graph"):
+        if not callable(getattr(torch.cuda, name, None)):
+            return f"torch.cuda.{name} is unavailable"
     return None
 
 
@@ -502,7 +262,6 @@ def _rasterizer_resource_contract_reason(
     selected_candidate,
     variant,
     manifest,
-    require_measured,
 ):
     """Validate launch feasibility and compare sealed measured resources."""
 
@@ -515,18 +274,13 @@ def _rasterizer_resource_contract_reason(
     expected_capability = manifest["compute_capability"]
     exact_runtime = {
         "abi_version": variant.abi_version,
+        "backend_family": variant.family,
+        "backend_abi_version": variant.abi_version,
         "worker_groups": expected_worker_groups,
         "block_threads": expected_threads,
         "compute_capability_major": expected_capability[0],
         "compute_capability_minor": expected_capability[1],
     }
-    if variant.family in (
-        PACKED_FIRST_LINEAR_ABI_FAMILY,
-        WHOLE_HEAD_ABI_FAMILY,
-        FULL_MLP_ABI_FAMILY,
-    ):
-        exact_runtime["backend_family"] = variant.family
-        exact_runtime["backend_abi_version"] = variant.abi_version
     for key, value in exact_runtime.items():
         actual = runtime_resources.get(key)
         if type(value) is int:
@@ -554,18 +308,17 @@ def _rasterizer_resource_contract_reason(
         return "selected mixed CTA has zero runtime occupancy"
 
     measured_resources = selected_candidate.get("resources")
-    if require_measured and not isinstance(measured_resources, dict):
+    if not isinstance(measured_resources, dict):
         return "selected Tacker candidate has no sealed measured resources"
-    if isinstance(measured_resources, dict):
-        for key, expected in measured_resources.items():
-            if expected is None:
-                continue
-            if key not in runtime_resources:
-                return "rasterizer resource {} is unavailable at runtime".format(
-                    key
-                )
-            if runtime_resources[key] != expected:
-                return "rasterizer resource {} changed from profile".format(key)
+    for key, expected in measured_resources.items():
+        if expected is None:
+            continue
+        if key not in runtime_resources:
+            return "rasterizer resource {} is unavailable at runtime".format(
+                key
+            )
+        if runtime_resources[key] != expected:
+            return "rasterizer resource {} changed from profile".format(key)
     return None
 
 
@@ -576,11 +329,11 @@ def tacker_support_reason(
     stage="fine",
     cam_type=None,
     override_color=None,
-    workload_name=None,
-    iteration=None,
     qualification_mode=False,
+    *,
+    require_native_raster=True,
 ):
-    """Check runtime support. Workload labels are accepted for API compatibility."""
+    """Check the full-MLP Graph contract and the chosen raster backend."""
 
     if not torch.cuda.is_available():
         return "CUDA is unavailable"
@@ -591,7 +344,7 @@ def tacker_support_reason(
     if cam_type == "PanopticSports":
         return "PanopticSports is not supported"
     if cam_type != "dynerf":
-        return "the first Tacker profile is restricted to dynerf"
+        return "the v13 path requires a dynerf camera"
     if bool(getattr(pipe, "debug", False)):
         return "rasterizer debug mode is unsupported"
     if bool(getattr(pipe, "compute_cov3D_python", False)):
@@ -643,18 +396,11 @@ def tacker_support_reason(
     structure_reason = _head_structure_reason(network)
     if structure_reason is not None:
         return structure_reason
-    if variant.backend == FULL_MLP_BACKEND:
-        structure_reason = _full_mlp_structure_reason(network)
-        if structure_reason is not None:
-            return structure_reason
-        partition_kind = selected_candidate["partition"]["kind"]
-        if (
-            partition_kind == FULL_MLP_OVERLAP_GRAPH_PARTITION_KIND
-            and not callable(
-                getattr(getattr(network, "grid", None), "forward_cuda_graph", None)
-            )
-        ):
-            return "HexPlane grid has no capture-safe CUDA Graph entry point"
+    structure_reason = _full_mlp_structure_reason(network)
+    if structure_reason is not None:
+        return structure_reason
+    if not callable(getattr(getattr(network, "grid", None), "forward_cuda_graph", None)):
+        return "HexPlane grid has no capture-safe CUDA Graph entry point"
 
     xyz_shape = tuple(getattr(getattr(pc, "get_xyz", None), "shape", ()))
     if not xyz_shape or xyz_shape[0] <= 0:
@@ -665,7 +411,7 @@ def tacker_support_reason(
     except Exception as error:
         return "rasterizer capability query failed: {}".format(error)
     capability_reason = _rasterizer_capability_contract_reason(
-        capabilities, selected_candidate, variant, manifest
+        capabilities, selected_candidate, variant, manifest, require_native_raster
     )
     if capability_reason is not None:
         return capability_reason
@@ -680,7 +426,6 @@ def tacker_support_reason(
         selected_candidate,
         variant,
         manifest,
-        require_measured=profile["schema_version"] == PROFILE_SCHEMA_VERSION,
     )
     if resource_reason is not None:
         return resource_reason

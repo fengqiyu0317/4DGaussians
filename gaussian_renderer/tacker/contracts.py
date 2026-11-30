@@ -7,11 +7,7 @@ import os
 
 
 PROFILE_SCHEMA_VERSION = 2
-LEGACY_PROFILE_SCHEMA_VERSION = 1
 RASTERIZER_COMMIT = "e49506654e8e11ed8a62d22bcb693e943fdecacf"
-PAIR_KEY = "raster.render_leaf+deformation.pos_deform[1].linear_128x128"
-LEGACY_VARIANT_ID = "legacy_pos_l1"
-LEGACY_ABI_FAMILY = "legacy_pos_l1_v1"
 SELECTION_OBJECTIVE = "median_throughput_fps"
 
 
@@ -48,62 +44,22 @@ def _deployment_target_from_environment():
     DEPLOYMENT_COMPUTE_CAPABILITY,
     DEPLOYMENT_GPU_NAME,
 ) = _deployment_target_from_environment()
-WORKLOAD_KEY = "flame_steak:14000:111525:1352x1014:{}".format(
-    DEPLOYMENT_CUDA_ARCH
-)
 EQUIVALENCE_FRACTION = 0.005
 PROMOTION_MIN_FPS_RATIO = 1.01
 PROMOTION_MIN_BOOTSTRAP_LOWER_EXCLUSIVE = 1.0
 FORMAL_BOOTSTRAP_RESAMPLES = 10000
 FORMAL_BOOTSTRAP_SEED = 0
 MIN_SELECTION_TRIALS = 10
-MIXED_ABI_SHA256 = (
-    "231c90c429321b2673b88ecd09efb40b6aedda7a23f3e061a2bcedec06d44426"
-)
-HEAD_ABI_SHA256 = (
-    "24570aa6e67e8b9b10fa94524fec4dc03a4eb3fdc3bf822af34c2c52ce4937ac"
-)
-# Updated after hashing ``abi/tacker_mixed_render_heads_v2.json``.  Keeping the
-# digest in the application contract makes a source/profile mismatch fail
-# closed before the first physical launch.
-MIXED_MULTI_ABI_SHA256 = (
-    "310b15957c5920773bb03a61a37c5771f6d4570393061ece4e1805fd20989056"
-)
-HEAD_MULTI_ABI_SHA256 = (
-    "9d6a1558acd6b642b975bcabe22abcbe3fd7242e4c9e0d635636ef4d2eb5da7f"
-)
-MIXED_MULTI_ABI_VERSION = 2
-FIRST_LINEAR_PARTITION_KIND = "first_linear_heads"
-PACKED_FIRST_LINEAR_PARTITION_KIND = "packed_first_linear_heads"
-WHOLE_HEAD_PARTITION_KIND = "whole_heads"
-FULL_MLP_PARTITION_KIND = "full_mlp"
-FULL_MLP_OVERLAP_PARTITION_KIND = "full_mlp_overlap"
 FULL_MLP_OVERLAP_GRAPH_PARTITION_KIND = "full_mlp_overlap_graph"
-FIRST_LINEAR_ABI_FAMILY = "first_linear_heads_v2"
-PACKED_FIRST_LINEAR_ABI_FAMILY = "packed_first_linear_v3"
-WHOLE_HEAD_ABI_FAMILY = "whole_heads_v4"
 FULL_MLP_ABI_FAMILY = "full_deform_mlp_v5"
-FIRST_LINEAR_BACKEND = "first_linear"
-PACKED_FIRST_LINEAR_BACKEND = "packed_first_linear"
-WHOLE_HEAD_BACKEND = "whole_head"
 FULL_MLP_BACKEND = "full_deform_mlp"
-PACKED_MIXED_ABI_MANIFEST = "abi/tacker_mixed_render_packed_heads_v3.json"
-WHOLE_HEAD_MIXED_ABI_MANIFEST = "abi/tacker_mixed_render_whole_heads_v4.json"
 FULL_MLP_MIXED_ABI_MANIFEST = "abi/tacker_mixed_render_deform_mlp_v5.json"
-PACKED_MIXED_ABI_SHA256 = (
-    "c98ed90853308179443146d3022e5da072c4f507975193f7a01f4fbe4400cf40"
-)
-WHOLE_HEAD_MIXED_ABI_SHA256 = (
-    "293b8471fc9397070f1d1ebbe1297420f24f49e6882369e2e6cf8dcd9d49b7a1"
-)
 FULL_MLP_MIXED_ABI_SHA256 = (
     "0472fca3de2ff8c6c37a70220a3e751918603203b0367bf321fb67f35c09c531"
 )
 DEFORM_MLP_ABI_SHA256 = (
     "1c8112a30ce8c5075689d3bd5ed03b8aaadbdcdf29f86cf92ee0a725af3b4900"
 )
-PACKED_MIXED_ABI_VERSION = 3
-WHOLE_HEAD_MIXED_ABI_VERSION = 4
 FULL_MLP_MIXED_ABI_VERSION = 5
 HEAD_ORDER = ("pos", "scales", "rotations", "opacity", "shs")
 HEAD_MODULES = {
@@ -139,28 +95,6 @@ _CORRECTNESS_LIMITS = {
     "ssim_drop_max": 0.0001,
     "lpips_increase_max": 0.0001,
 }
-
-# Schema-v1 profiles remain readable during migration.  Their old performance
-# limits are checked for structural compatibility only; Phase 1 deliberately
-# does not use them as runtime admission gates.
-_LEGACY_LOCKED_LIMITS = {
-    "raster_slowdown_pct_max": 5.0,
-    "end_to_end_ratio_max": 1.0,
-    **_CORRECTNESS_LIMITS,
-}
-
-_MEASUREMENT_KEYS = (
-    "raster_slowdown_pct",
-    "mixed_p50_ms",
-    "solo_raster_p50_ms",
-    "solo_head_p50_ms",
-    "tacker_end_to_end_p50_ms",
-    "two_stream_end_to_end_p50_ms",
-    "psnr_drop_db",
-    "ssim_drop",
-    "lpips_increase",
-)
-
 
 class TackerProfileError(ValueError):
     """Raised when an admission profile is malformed or has a bad hash."""
@@ -335,24 +269,12 @@ def _validate_v2_manifest(manifest, workload_key):
         raise TackerProfileError("manifest.persistent_blocks must be an int >= 0")
 
 
-def _first_linear_node(head_name):
-    return "deformation.{}[1].linear_128x128".format(HEAD_MODULES[head_name])
-
-
 def _full_head_node(head_name):
     return "deformation.{}".format(HEAD_MODULES[head_name])
 
 
 def _backbone_node():
     return "deformation.feature_out[0].linear_32x128"
-
-
-def _suffix_head_nodes(head_name):
-    module_name = HEAD_MODULES[head_name]
-    return [
-        "deformation.{}[2]".format(module_name),
-        "deformation.{}[3]".format(module_name),
-    ]
 
 
 def _canonical_head_names(value, section):
@@ -412,7 +334,7 @@ def _validate_candidate_resources(candidate, section, require_measured=False):
             )
 
 
-def _validate_phase31_builder_arguments(
+def _validate_mlp_builder_arguments(
     variant_id, selected_heads, worker_groups, persistent_blocks
 ):
     if not isinstance(variant_id, str) or not variant_id:

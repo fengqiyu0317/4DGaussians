@@ -22,7 +22,7 @@ from .tacker.full_mlp import (
 )
 from .tacker.hexplane_graph import _HexPlaneCudaGraphSlot
 from .tacker.profiles import load_tacker_profile, validate_profile_workload
-from .tacker.registry import fusion_variant_from_candidate
+from .tacker.mlp_contracts import fusion_variant_from_candidate
 from .tacker.support import tacker_support_reason
 
 
@@ -113,7 +113,7 @@ class GsplatMixedRenderer:
         admission_pipe = copy(pipe)
         admission_pipe.raster_backend = "diff_gaussian"
         reason = tacker_support_reason(pc, admission_pipe, self.parent_profile,
-                                       cam_type=cam_type, qualification_mode=True)
+                                       cam_type=cam_type, qualification_mode=True, require_native_raster=False)
         if reason is not None:
             raise RuntimeError("parent Graph workload qualification failed: " + reason)
         try:
