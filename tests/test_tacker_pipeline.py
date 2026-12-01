@@ -675,6 +675,25 @@ class ProfileContractTest(unittest.TestCase):
                     loader()
             read.assert_not_called()
 
+    def test_renderer_profile_returns_variant_only_for_selected_tacker_candidate(self):
+        profile = _template_profile(self.module)
+        tacker_id = profile["selected_variant_id"]
+        for selected_id in (tacker_id, "serial", "two_stream"):
+            with self.subTest(selected_id=selected_id):
+                profile["selected_variant_id"] = selected_id
+                profile["profile_sha256"] = self.module.profile_sha256(profile)
+                loaded, variant, _, _, error = self.module.layers.profiles.load_renderer_profile(
+                    profile_override=profile, profile_path=None,
+                    profile_snapshot_error=None, qualification_mode=True,
+                )
+                self.assertIsNone(error)
+                self.assertEqual(loaded, profile)
+                if selected_id == tacker_id:
+                    self.assertEqual(variant.variant_id, selected_id)
+                    self.assertEqual(variant.persistent_blocks, profile["manifest"]["persistent_blocks"])
+                else:
+                    self.assertIsNone(variant)
+
     def test_explicit_override_is_validated_and_copied_without_file_access(self):
         source = self.module.load_tacker_profile(QUALIFICATION_PROFILE_PATH)
         with mock.patch.object(self.module.layers.profiles, "_stable_profile_bytes") as read:

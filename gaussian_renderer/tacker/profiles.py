@@ -23,7 +23,10 @@ from .contracts import (
     manifest_sha256,
     profile_sha256,
 )
-from .mlp_contracts import _validate_full_mlp_overlap_graph_v2_candidate
+from .mlp_contracts import (
+    _validate_full_mlp_overlap_graph_v2_candidate,
+    fusion_variant_from_candidate,
+)
 from .selection import _validate_v2_selection
 
 
@@ -370,7 +373,7 @@ def load_tacker_profile_snapshot(profile_path=None, profile_override=None):
 
 
 def load_renderer_profile(*, profile_path, profile_override, profile_snapshot_error, qualification_mode):
-    """Return the renderer's profile, file digest, source path and fallback reason."""
+    """Return the profile, optional v13 variant, file digest, source path and load error."""
     try:
         if profile_snapshot_error is not None:
             if type(profile_snapshot_error) is not str or not profile_snapshot_error.strip():
@@ -384,7 +387,7 @@ def load_renderer_profile(*, profile_path, profile_override, profile_snapshot_er
             raise TackerProfileError("qualification_mode must be boolean")
         if profile_snapshot_error is not None:
             # Use the caller's snapshot failure without reopening the file.
-            return None, None, None, profile_snapshot_error
+            raise TackerProfileError(profile_snapshot_error)
         if qualification_mode and (profile_override is None or profile_path is not None):
             raise TackerProfileError(
                 "qualification_mode requires an explicit profile_override and "
@@ -393,9 +396,13 @@ def load_renderer_profile(*, profile_path, profile_override, profile_snapshot_er
         profile, file_sha256, source_path = load_tacker_profile_snapshot(
             profile_path=profile_path, profile_override=profile_override
         )
+        candidate = selected_tacker_candidate(profile)
+        variant = None
+        if candidate["execution_mode"] == "tacker":
+            variant = fusion_variant_from_candidate(candidate)
     except TackerProfileError as error:
-        return None, None, None, str(error)
-    return profile, file_sha256, source_path, None
+        return None, None, None, None, str(error)
+    return profile, variant, file_sha256, source_path, None
 
 
 def load_tacker_profile(profile_path=None, profile_override=None):

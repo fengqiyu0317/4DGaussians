@@ -13,10 +13,9 @@ import torch
 from .. import TwoStreamRenderer
 from .cuda_resources import CudaScheduleResources
 from .deformation_schedule import DeformationSchedule
-from .profiles import load_renderer_profile, selected_tacker_candidate
+from .profiles import load_renderer_profile
 from .raster_schedule import RasterSchedule
 from .overlap_v13 import FullMlpOverlapGraphPartition
-from .mlp_contracts import fusion_variant_from_candidate
 from .schedule_diagnostics import new_execution_counts, validate_execution_counts
 from .support import tacker_support_reason
 
@@ -57,6 +56,7 @@ class TackerRenderer(DeformationSchedule, RasterSchedule, CudaScheduleResources)
 
         (
             self.profile,
+            variant,
             self.profile_file_sha256,
             self.profile_source_path,
             self._profile_error,
@@ -71,18 +71,15 @@ class TackerRenderer(DeformationSchedule, RasterSchedule, CudaScheduleResources)
         self.cached_mlp_parameters = None
         self._cache_ready = None
         self._cache_error = None
-        if self.profile is not None:
-            candidate = selected_tacker_candidate(self.profile)
-            if candidate["execution_mode"] == "tacker":
-                try:
-                    variant = fusion_variant_from_candidate(candidate)
-                    self.partition = FullMlpOverlapGraphPartition(variant)
-                    self.cached_mlp_parameters = self.partition.cache_parameters(pc)
-                    if any(tensor.is_cuda for tensor in self.cached_mlp_parameters):
-                        self._cache_ready = torch.cuda.Event(blocking=False)
-                        self._cache_ready.record(torch.cuda.current_stream(self.device))
-                except Exception as error:
-                    self._cache_error = str(error)
+        if variant is not None:
+            try:
+                self.partition = FullMlpOverlapGraphPartition(variant)
+                self.cached_mlp_parameters = self.partition.cache_parameters(pc)
+                if any(tensor.is_cuda for tensor in self.cached_mlp_parameters):
+                    self._cache_ready = torch.cuda.Event(blocking=False)
+                    self._cache_ready.record(torch.cuda.current_stream(self.device))
+            except Exception as error:
+                self._cache_error = str(error)
 
         self._active = False
         self._last_fallback_reason = None
