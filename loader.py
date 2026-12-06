@@ -1,13 +1,16 @@
-"""Lazy JIT loader for standalone gsplat + Deform MLP tensor_v7_ca kernels.
+"""Lazy JIT loader for standalone gsplat + Deform MLP tensor_v7_ca and v8 kernels.
 
 Structure:
-- Declares supported tensor_v7_ca kernel variants and warp-split configurations.
-- Compiles csrc/bindings_tensor_v7_ca.cpp and csrc/mixed_tensor_v7_ca.cu against
-  csrc/include/deform_mlp_device.cuh via torch.utils.cpp_extension.load.
+- Declares supported tensor_v7_ca legacy variants and v8 Deform/Raster/Fused variants.
+- Compiles the corresponding C++/CUDA sources against csrc/include via
+  torch.utils.cpp_extension.load.
 
 Usage:
   from loader import load_extension, VARIANTS
   ext = load_extension("tensor_v7_ca")
+  ext_v8 = load_extension("deform_v8_m32_fp16")
+  ext_r8 = load_extension("raster_v8_r8_b32")
+  ext_f8 = load_extension("fused_v8_static_r4_b32_m32_fp16")
 """
 
 from pathlib import Path
@@ -23,7 +26,112 @@ WIDE_WARP_SPLITS = {
     "tensor_v7_ca_wide_r8_d8_reuse": (8, 8),
     "tensor_v7_ca_wide_r8_d8_lean": (8, 8),
 }
-VARIANTS = (DEFAULT_VARIANT, *WIDE_WARP_SPLITS)
+
+# Mapping: variant -> (tile_rows, backbone_prec_code, reuse_weights)
+# backbone_prec_code: 0 = FP32, 1 = FP16 WMMA, 2 = BF16 WMMA
+DEFORM_V8_VARIANTS = {
+    "deform_v8_m16_fp32": (16, 0, 1),
+    "deform_v8_m32_fp32": (32, 0, 1),
+    "deform_v8_m64_fp32": (64, 0, 1),
+    "deform_v8_m16_fp32_noreuse": (16, 0, 0),
+    "deform_v8_m16_fp16": (16, 1, 1),
+    "deform_v8_m32_fp16": (32, 1, 1),
+    "deform_v8_m64_fp16": (64, 1, 1),
+    "deform_v8_m16_bf16": (16, 2, 1),
+    "deform_v8_m32_bf16": (32, 2, 1),
+    "deform_v8_m64_bf16": (64, 2, 1),
+}
+
+# Mapping: variant -> (raster_warps, batch_size, min_blocks)
+RASTER_V8_VARIANTS = {
+    "raster_v8_r8_b32": (8, 32, 6),
+    "raster_v8_r8_b64": (8, 64, 6),
+    "raster_v8_r4_b32": (4, 32, 4),
+    "raster_v8_r4_b64": (4, 64, 4),
+}
+
+# Mapping: variant -> (raster_warps, batch_size, tile_rows, prec_code, sched_mode, min_blocks)
+# prec_code:  0 = FP32, 1 = FP16 WMMA, 2 = BF16 WMMA
+# sched_mode: 0 = Static paired, 1 = Persistent dual atomic cursors
+FUSED_V8_VARIANTS = {
+    # Group A: 8R+4D + M=32 FP16 (4 CTAs/SM = 48 warps, 100 KB SMEM bucket -> 156 KB L1)
+    "fused_v8_static_r8_b32_m32_fp16": (8, 32, 32, 1, 0, 4),
+    "fused_v8_pers_r8_b32_m32_fp16": (8, 32, 32, 1, 1, 4),
+    "fused_v8_static_r8_b64_m32_fp16": (8, 64, 32, 1, 0, 4),
+    "fused_v8_pers_r8_b64_m32_fp16": (8, 64, 32, 1, 1, 4),
+    # Group B: 4R+4D + M=32 FP16 (4 CTAs/SM @ 64 regs vs 5 CTAs/SM @ 48 regs, 156 KB L1)
+    "fused_v8_static_r4_b32_m32_fp16": (4, 32, 32, 1, 0, 4),
+    "fused_v8_pers_r4_b32_m32_fp16": (4, 32, 32, 1, 1, 4),
+    "fused_v8_static_r4_b32_m32_fp16_c5": (4, 32, 32, 1, 0, 5),
+    "fused_v8_pers_r4_b32_m32_fp16_c5": (4, 32, 32, 1, 1, 5),
+    # Group C: M=64 FP16 (minimum weight traffic vs occupancy/spill tradeoff)
+    "fused_v8_pers_r8_b64_m64_fp16_c3": (8, 64, 64, 1, 1, 3),
+    "fused_v8_pers_r8_b64_m64_fp16_c2": (8, 64, 64, 1, 1, 2),
+    "fused_v8_static_r8_b64_m64_fp16_c3": (8, 64, 64, 1, 0, 3),
+    "fused_v8_pers_r8_b32_m64_fp16_c3": (8, 32, 64, 1, 1, 3),
+    "fused_v8_pers_r4_b32_m64_fp16_c3": (4, 32, 64, 1, 1, 3),
+    "fused_v8_pers_r4_b32_m64_fp16_c2": (4, 32, 64, 1, 1, 2),
+    # Group D: FP32 lossless controls (strict 0.00e+00 Pareto frontier)
+    "fused_v8_pers_r8_b64_m32_fp32": (8, 64, 32, 0, 1, 4),
+    "fused_v8_pers_r8_b64_m32_fp32_c3": (8, 64, 32, 0, 1, 3),
+    "fused_v8_static_r8_b64_m32_fp32": (8, 64, 32, 0, 0, 4),
+    "fused_v8_pers_r4_b32_m32_fp32": (4, 32, 32, 0, 1, 4),
+    "fused_v8_pers_r4_b32_m32_fp32_c5": (4, 32, 32, 0, 1, 5),
+    # Surgical Pareto follow-ups (M=64 lossless + 4R+4D 6 CTA/SM 100% occ)
+    "fused_v8_pers_r8_b64_m64_fp32_c3": (8, 64, 64, 0, 1, 3),
+    "fused_v8_pers_r4_b32_m32_fp16_c6": (4, 32, 32, 1, 1, 6),
+    "fused_v8_static_r4_b32_m32_fp16_c6": (4, 32, 32, 1, 0, 6),
+    "fused_v8_static_r4_b32_m32_fp32_c5": (4, 32, 32, 0, 0, 5),
+    # P0 exploration: chunked hidden SMEM/register compression & M=64 @ 4 CTAs/SM
+    "fused_v8_pers_r8_b64_m64_fp16_c4": (8, 64, 64, 1, 1, 4, 64),
+    "fused_v8_pers_r8_b64_m64_fp32_c4": (8, 64, 64, 0, 1, 4, 64),
+    "fused_v8_pers_r8_b32_m64_fp16_c4": (8, 32, 64, 1, 1, 4, 64),
+    "fused_v8_pers_r8_b32_m64_fp32_c4": (8, 32, 64, 0, 1, 4, 64),
+    "fused_v8_pers_r8_b64_m64_h32_fp16_c3": (8, 64, 64, 1, 1, 3, 32),
+    "fused_v8_pers_r8_b64_m64_h32_fp16_c4": (8, 64, 64, 1, 1, 4, 32),
+    "fused_v8_pers_r8_b32_m64_h32_fp16_c4": (8, 32, 64, 1, 1, 4, 32),
+    "fused_v8_pers_r8_b64_m64_h32_fp32_c3": (8, 64, 64, 0, 1, 3, 32),
+    "fused_v8_pers_r8_b64_m64_h32_fp32_c4": (8, 64, 64, 0, 1, 4, 32),
+    "fused_v8_pers_r4_b32_m64_h32_fp16_c4": (4, 32, 64, 1, 1, 4, 32),
+    "fused_v8_pers_r4_b32_m64_h32_fp16_c5": (4, 32, 64, 1, 1, 5, 32),
+    "fused_v8_pers_r8_b64_m64_h16_fp16_c4": (8, 64, 64, 1, 1, 4, 16),
+    "fused_v8_pers_r8_b32_m64_h16_fp16_c4": (8, 32, 64, 1, 1, 4, 16),
+    "fused_v8_pers_r4_b32_m32_h16_fp16_c6": (4, 32, 32, 1, 1, 6, 16),
+    # Track 1: 4R+4D FP32 higher CTA/SM exploration (full ChunkRows = TileRows weight reuse)
+    "fused_v8_pers_r4_b32_m32_fp32_c6": (4, 32, 32, 0, 1, 6),
+    "fused_v8_static_r4_b32_m32_fp32_c6": (4, 32, 32, 0, 0, 6),
+    "fused_v8_pers_r4_b32_m64_fp32_c4": (4, 32, 64, 0, 1, 4),
+    "fused_v8_pers_r4_b32_m64_fp32_c5": (4, 32, 64, 0, 1, 5),
+    "fused_v8_pers_r4_b32_m64_fp32_c6": (4, 32, 64, 0, 1, 6),
+    "fused_v8_static_r4_b32_m64_fp32_c5": (4, 32, 64, 0, 0, 5),
+    # Track 2: cooperative 8D (256 Deform threads sharing 1 DeformScratch, bar=3)
+    # Spec tuple: (raster_warps, batch_size, tile_rows, prec_code, sched_mode, min_blocks,
+    #              chunk_rows, deform_warps, deform_coop_mode: 0=row-split, 1=col-split)
+    "fused_v8_pers_r8_d8_b64_m64_fp32_c3": (8, 64, 64, 0, 1, 3, 64, 8, 0),
+    "fused_v8_pers_r8_d8_b32_m64_fp32_c3": (8, 32, 64, 0, 1, 3, 64, 8, 0),
+    "fused_v8_pers_r8_d8_b64_m64_fp32_c2": (8, 64, 64, 0, 1, 2, 64, 8, 0),
+    "fused_v8_pers_r8_d8_b64_m32_fp32_c3": (8, 64, 32, 0, 1, 3, 32, 8, 0),
+    "fused_v8_pers_r4_d8_b32_m64_fp32_c4": (4, 32, 64, 0, 1, 4, 64, 8, 0),
+    "fused_v8_pers_r4_d8_b32_m64_fp32_c3": (4, 32, 64, 0, 1, 3, 64, 8, 0),
+    "fused_v8_pers_r4_d8_b32_m32_fp32_c4": (4, 32, 32, 0, 1, 4, 32, 8, 0),
+    # Track 2 A/B: col-split (N=128 split across 8 warps, strict 4x register weight reuse)
+    "fused_v8_pers_r8_d8c_b64_m64_fp32_c3": (8, 64, 64, 0, 1, 3, 64, 8, 1),
+    "fused_v8_pers_r8_d8c_b32_m64_fp32_c3": (8, 32, 64, 0, 1, 3, 64, 8, 1),
+    "fused_v8_pers_r8_d8c_b64_m64_fp32_c2": (8, 64, 64, 0, 1, 2, 64, 8, 1),
+    "fused_v8_pers_r4_d8c_b32_m64_fp32_c4": (4, 32, 64, 0, 1, 4, 64, 8, 1),
+    "fused_v8_pers_r4_d8c_b32_m64_fp32_c3": (4, 32, 64, 0, 1, 3, 64, 8, 1),
+    # Track 2 optional FP16 controls on 8R+8D M=64 c3
+    "fused_v8_pers_r8_d8_b64_m64_fp16_c3": (8, 64, 64, 1, 1, 3, 64, 8, 0),
+    "fused_v8_pers_r8_d8c_b64_m64_fp16_c3": (8, 64, 64, 1, 1, 3, 64, 8, 1),
+}
+
+VARIANTS = (
+    DEFAULT_VARIANT,
+    *WIDE_WARP_SPLITS,
+    *DEFORM_V8_VARIANTS,
+    *RASTER_V8_VARIANTS,
+    *FUSED_V8_VARIANTS,
+)
 
 _CACHE = {}
 
@@ -39,6 +147,97 @@ def load_extension(variant: str = DEFAULT_VARIANT, verbose: bool = False):
 
     root = Path(__file__).resolve().parent
     csrc = root / "csrc"
+
+    if variant in DEFORM_V8_VARIANTS:
+        tile_rows, prec_code, reuse_weights = DEFORM_V8_VARIANTS[variant]
+        sources = [
+            str(csrc / "bindings_v8.cpp"),
+            str(csrc / "fused_v8_kernels.cu"),
+        ]
+        cuda_flags = [
+            "-O3",
+            "--use_fast_math",
+            "-lineinfo",
+            f"-DGSPLAT_V8_DEFORM_TILE_ROWS={tile_rows}",
+            f"-DGSPLAT_V8_BACKBONE_PREC={prec_code}",
+            f"-DGSPLAT_V8_REUSE_WEIGHTS={reuse_weights}",
+            "--ptxas-options=-v",
+        ]
+        _CACHE[variant] = jit_load(
+            name=f"gsplat_ca_bench_{variant}",
+            sources=sources,
+            extra_include_paths=[str(csrc / "include")],
+            extra_cflags=["-O3"],
+            extra_cuda_cflags=cuda_flags,
+            verbose=verbose,
+        )
+        return _CACHE[variant]
+
+    if variant in RASTER_V8_VARIANTS:
+        raster_warps, batch_size, min_blocks = RASTER_V8_VARIANTS[variant]
+        sources = [
+            str(csrc / "bindings_v8.cpp"),
+            str(csrc / "fused_v8_kernels.cu"),
+        ]
+        cuda_flags = [
+            "-O3",
+            "--use_fast_math",
+            "-lineinfo",
+            f"-DGSPLAT_V8_RASTER_WARPS={raster_warps}",
+            f"-DGSPLAT_V8_RASTER_BATCH_SIZE={batch_size}",
+            f"-DGSPLAT_V8_MIN_BLOCKS={min_blocks}",
+            "-DGSPLAT_V8_MODE_RASTER_SOLO=1",
+            "--ptxas-options=-v",
+        ]
+        _CACHE[variant] = jit_load(
+            name=f"gsplat_ca_bench_{variant}",
+            sources=sources,
+            extra_include_paths=[str(csrc / "include")],
+            extra_cflags=["-O3"],
+            extra_cuda_cflags=cuda_flags,
+            verbose=verbose,
+        )
+        return _CACHE[variant]
+
+    if variant in FUSED_V8_VARIANTS:
+        spec = FUSED_V8_VARIANTS[variant]
+        raster_warps, batch_size, tile_rows, prec_code, sched_mode, min_blocks = spec[:6]
+        chunk_rows = spec[6] if len(spec) > 6 else tile_rows
+        deform_warps = spec[7] if len(spec) > 7 else 4
+        deform_coop_mode = spec[8] if len(spec) > 8 else 0
+        sources = [
+            str(csrc / "bindings_v8.cpp"),
+            str(csrc / "fused_v8_kernels.cu"),
+        ]
+        cuda_flags = [
+            "-O3",
+            "--use_fast_math",
+            "-lineinfo",
+            f"-DGSPLAT_V8_RASTER_WARPS={raster_warps}",
+            f"-DGSPLAT_V8_RASTER_BATCH_SIZE={batch_size}",
+            f"-DGSPLAT_V8_DEFORM_TILE_ROWS={tile_rows}",
+            f"-DGSPLAT_V8_DEFORM_CHUNK_ROWS={chunk_rows}",
+            f"-DGSPLAT_V8_BACKBONE_PREC={prec_code}",
+            "-DGSPLAT_V8_REUSE_WEIGHTS=1",
+            f"-DGSPLAT_V8_FUSED_SCHED_MODE={sched_mode}",
+            f"-DGSPLAT_V8_MIN_BLOCKS={min_blocks}",
+            "-DGSPLAT_V8_MODE_FUSED=1",
+            "--ptxas-options=-v",
+        ]
+        if deform_warps != 4:
+            cuda_flags.append(f"-DGSPLAT_V8_DEFORM_WARPS={deform_warps}")
+        if deform_coop_mode != 0:
+            cuda_flags.append(f"-DGSPLAT_V8_DEFORM_COOP_MODE={deform_coop_mode}")
+        _CACHE[variant] = jit_load(
+            name=f"gsplat_ca_bench_{variant}",
+            sources=sources,
+            extra_include_paths=[str(csrc / "include")],
+            extra_cflags=["-O3"],
+            extra_cuda_cflags=cuda_flags,
+            verbose=verbose,
+        )
+        return _CACHE[variant]
+
     sources = [
         str(csrc / "bindings_tensor_v7_ca.cpp"),
         str(csrc / "mixed_tensor_v7_ca.cu"),
