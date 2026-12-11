@@ -12,6 +12,7 @@ import torch.nn.init as init
 from utils.graphics_utils import apply_rotation, batch_quaternion_multiply
 from scene.hexplane import HexPlaneField
 from scene.grid import DenseGrid
+from scene.fp16_heads import FP16HeadLinear
 # from scene.grid import HashHexPlane
 class Deformation(nn.Module):
     def __init__(self, D=8, W=256, input_ch=27, input_ch_time=9, grid_pe=0, skips=[], args=None):
@@ -58,11 +59,11 @@ class Deformation(nn.Module):
             self.feature_out.append(nn.ReLU())
             self.feature_out.append(nn.Linear(self.W,self.W))
         self.feature_out = nn.Sequential(*self.feature_out)
-        self.pos_deform = nn.Sequential(nn.ReLU(),nn.Linear(self.W,self.W),nn.ReLU(),nn.Linear(self.W, 3))
-        self.scales_deform = nn.Sequential(nn.ReLU(),nn.Linear(self.W,self.W),nn.ReLU(),nn.Linear(self.W, 3))
-        self.rotations_deform = nn.Sequential(nn.ReLU(),nn.Linear(self.W,self.W),nn.ReLU(),nn.Linear(self.W, 4))
-        self.opacity_deform = nn.Sequential(nn.ReLU(),nn.Linear(self.W,self.W),nn.ReLU(),nn.Linear(self.W, 1))
-        self.shs_deform = nn.Sequential(nn.ReLU(),nn.Linear(self.W,self.W),nn.ReLU(),nn.Linear(self.W, 16*3))
+        self.pos_deform = nn.Sequential(nn.ReLU(),FP16HeadLinear(self.W,self.W),nn.ReLU(),FP16HeadLinear(self.W, 3))
+        self.scales_deform = nn.Sequential(nn.ReLU(),FP16HeadLinear(self.W,self.W),nn.ReLU(),FP16HeadLinear(self.W, 3))
+        self.rotations_deform = nn.Sequential(nn.ReLU(),FP16HeadLinear(self.W,self.W),nn.ReLU(),FP16HeadLinear(self.W, 4))
+        self.opacity_deform = nn.Sequential(nn.ReLU(),FP16HeadLinear(self.W,self.W),nn.ReLU(),FP16HeadLinear(self.W, 1))
+        self.shs_deform = nn.Sequential(nn.ReLU(),FP16HeadLinear(self.W,self.W),nn.ReLU(),FP16HeadLinear(self.W, 16*3))
 
     def query_time(self, rays_pts_emb, scales_emb, rotations_emb, time_feature, time_emb):
 

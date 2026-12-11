@@ -199,6 +199,16 @@ python train.py -s data/dnerf/bouncingballs --port 6017 --expname "dnerf/bouncin
 
 ## Rendering
 
+On the `fp16` branch, CUDA rendering under `torch.no_grad()` or
+`torch.inference_mode()` uses FP16 operands and FP32 accumulation for both
+linear layers of each enabled deformation head (position, scale, rotation,
+opacity and spherical harmonics). Biases and head outputs are FP32. Use
+the original FP32 checkpoints and the rendering command below. Training with
+gradients, the shared feature network and the rasterizer retain their original
+precision. On PyTorch versions without `torch.mm(..., out_dtype=torch.float32)`,
+the first CUDA render builds a small cuBLAS binding with the CUDA toolkit,
+a C++ compiler and Ninja.
+
 Run the following script to render the images.
 
 ```
