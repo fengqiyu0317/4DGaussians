@@ -43,6 +43,16 @@ constexpr int kDeformActStride = kDeformWidth + 8;
 // 40 halfs/bf16s = 80 bytes = 20 32-bit words; 8 rows span all 32 banks without conflict.
 constexpr int kDeformFeatLowpStride = kDeformInput + 8;
 
+// Per-CTA FP32 residual scratch stride (floats per local row):
+// xyz [0..2], scale [4..6], rot [8..11], opacity [12], sh [16..63] (16-byte aligned).
+constexpr int kDeformDualScratchStride = 64;
+
+enum class DeformTailEpilogue : int {
+    kDirectStore = 0,
+    kLocalScratchOut = 1,
+    kResidualActivate = 2,
+};
+
 enum class BackbonePrecision : int {
     kFp32 = 0,
     kFp16 = 1,
@@ -93,6 +103,10 @@ __device__ __forceinline__ int deform_head_width(int head) {
 
 __device__ __forceinline__ int deform_head_bias_offset(int head) {
     return head == 0 ? 0 : (head == 1 ? 3 : (head == 2 ? 6 : (head == 3 ? 10 : 11)));
+}
+
+__device__ __forceinline__ int deform_head_scratch_offset(int head) {
+    return head == 0 ? 0 : (head == 1 ? 4 : (head == 2 ? 8 : (head == 3 ? 12 : 16)));
 }
 
 // Store 128 per-thread FP32 values into one row of FP16 SMEM using half2 pairs
@@ -181,6 +195,24 @@ __device__ __forceinline__ void deform_backbone_fp32_chunk(
 // ---- Backbone: FP16 / BF16 WMMA Tensor Core path (ChunkRows rows) ----
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// Load 16 contiguous 16-bit elements (32 B) per row across 4 lanes using one 64-bit load,
+// then shuffle into mma.sync m16n8k16 B-operand fragment pair (lo=[0..7], hi=[8..15]).
+__device__ __forceinline__ void load_16h_coalesced_pair(
+    const void* row_k_ptr,
+    int lane,
+    unsigned int& out_lo,
+    unsigned int& out_hi) {
+    const int tid4 = lane & 3;
+    const int grp_base = lane & ~3;
+    const uint2 u = reinterpret_cast<const uint2*>(row_k_ptr)[tid4];
+    const unsigned int lx = __shfl_sync(0xffffffff, u.x, grp_base + (tid4 >> 1));
+    const unsigned int ly = __shfl_sync(0xffffffff, u.y, grp_base + (tid4 >> 1));
+    out_lo = (tid4 & 1) ? ly : lx;
+    const unsigned int hx = __shfl_sync(0xffffffff, u.x, grp_base + 2 + (tid4 >> 1));
+    const unsigned int hy = __shfl_sync(0xffffffff, u.y, grp_base + 2 + (tid4 >> 1));
+    out_hi = (tid4 & 1) ? hy : hx;
+}
+
 template <BackbonePrecision Prec, int ChunkRows, int DeformWarps = 4,
           DeformCoopMode CoopMode = DeformCoopMode::kRowSplit, typename StageT,
           typename SyncPolicy>
@@ -246,16 +278,16 @@ __device__ __forceinline__ void deform_backbone_lowp_chunk(
     for (int n = 0; n < kNSteps; ++n) {
         const int col =
             kColSplit8 ? (col_warp * 16 + n * 8) : (col_warp * 16 + (n / 2) * 64 + (n % 2) * 8);
-        const char* b_base =
-            w_base + (static_cast<size_t>(col + group) * kDeformInput + pair) * 2;
+        const char* b_row =
+            w_base + static_cast<size_t>(col + group) * kDeformInput * 2;
         float c0[kNumMicro] = {};
         float c1[kNumMicro] = {};
         float c2[kNumMicro] = {};
         float c3[kNumMicro] = {};
 #pragma unroll
         for (int k = 0; k < kDeformInput; k += 16) {
-            const unsigned int b0 = *reinterpret_cast<const unsigned int*>(b_base + k * 2);
-            const unsigned int b1 = *reinterpret_cast<const unsigned int*>(b_base + (k + 8) * 2);
+            unsigned int b0, b1;
+            load_16h_coalesced_pair(b_row + k * 2, lane, b0, b1);
 #pragma unroll
             for (int m = 0; m < kNumMicro; ++m) {
                 unsigned int a0, a1, a2, a3;
@@ -342,15 +374,15 @@ __device__ __forceinline__ void deform_head_linear_relu_reused_v8(
     for (int n = 0; n < kNSteps; ++n) {
         const int col =
             kColSplit8 ? (col_warp * 16 + n * 8) : (col_warp * 16 + (n / 2) * 64 + (n % 2) * 8);
-        const half* b_base = weights + (col + group) * kDeformWidth + pair;
+        const half* b_row = weights + (col + group) * kDeformWidth;
         float c0[kNumMicro] = {};
         float c1[kNumMicro] = {};
         float c2[kNumMicro] = {};
         float c3[kNumMicro] = {};
 #pragma unroll 1
         for (int k = 0; k < kDeformWidth; k += 16) {
-            const unsigned int b0 = *reinterpret_cast<const unsigned int*>(b_base + k);
-            const unsigned int b1 = *reinterpret_cast<const unsigned int*>(b_base + k + 8);
+            unsigned int b0, b1;
+            load_16h_coalesced_pair(b_row + k, lane, b0, b1);
 #pragma unroll
             for (int m = 0; m < kNumMicro; ++m) {
                 unsigned int a0, a1, a2, a3;
@@ -387,7 +419,8 @@ __device__ __forceinline__ void deform_head_linear_relu_reused_v8(
 }
 
 template <int ChunkRows, int DeformWarps = 4,
-          DeformCoopMode CoopMode = DeformCoopMode::kRowSplit>
+          DeformCoopMode CoopMode = DeformCoopMode::kRowSplit,
+          DeformTailEpilogue Epilogue = DeformTailEpilogue::kDirectStore>
 __device__ __forceinline__ void deform_tail_direct_reused_v8(
     const half* packed_tail_weights,
     const float* tail_biases,
@@ -396,7 +429,9 @@ __device__ __forceinline__ void deform_tail_direct_reused_v8(
     const half* hidden_in,
     int head,
     int chunk_row_begin,
-    int tid) {
+    int tid,
+    const float* base_head = nullptr,
+    float* cta_scratch = nullptr) {
     static_assert(DeformWarps == 4 || DeformWarps == 8,
                   "deform_tail_direct_reused_v8 supports DeformWarps in {4, 8}");
     constexpr bool kRowSplit8 = (DeformWarps == 8) && (CoopMode == DeformCoopMode::kRowSplit);
@@ -426,15 +461,15 @@ __device__ __forceinline__ void deform_tail_direct_reused_v8(
 
 #pragma unroll 1
     for (int col = warp_col; col < col_end; col += 8) {
-        const half* b_base = weights + (col + group) * kDeformWidth + pair;
+        const half* b_row = weights + (col + group) * kDeformWidth;
         float c0[kNumMicro] = {};
         float c1[kNumMicro] = {};
         float c2[kNumMicro] = {};
         float c3[kNumMicro] = {};
 #pragma unroll 1
         for (int k = 0; k < kDeformWidth; k += 16) {
-            const unsigned int b0 = *reinterpret_cast<const unsigned int*>(b_base + k);
-            const unsigned int b1 = *reinterpret_cast<const unsigned int*>(b_base + k + 8);
+            unsigned int b0, b1;
+            load_16h_coalesced_pair(b_row + k, lane, b0, b1);
 #pragma unroll
             for (int m = 0; m < kNumMicro; ++m) {
                 unsigned int a0, a1, a2, a3;
@@ -455,41 +490,242 @@ __device__ __forceinline__ void deform_tail_direct_reused_v8(
         }
         const int col0 = col + pair;
         const int col1 = col0 + 1;
-        if (head == 4) {
-            const float b0 = tail_biases[bias_off + col0];
-            const float b1 = tail_biases[bias_off + col1];
-#pragma unroll
-            for (int m = 0; m < kNumMicro; ++m) {
-                const int r0 = chunk_row_begin + wg_row_off + m * kDeformMicroRows + group;
-                const int r1 = r0 + 8;
-                if (r0 < rows) {
-                    *reinterpret_cast<float2*>(output + static_cast<size_t>(r0) * 48 + col0) =
-                        make_float2(c0[m] + b0, c1[m] + b1);
-                }
-                if (r1 < rows) {
-                    *reinterpret_cast<float2*>(output + static_cast<size_t>(r1) * 48 + col0) =
-                        make_float2(c2[m] + b0, c3[m] + b1);
-                }
-            }
-        } else {
-            if (col0 < width) {
+        if constexpr (Epilogue == DeformTailEpilogue::kDirectStore) {
+            if (head == 4) {
                 const float b0 = tail_biases[bias_off + col0];
-#pragma unroll
-                for (int m = 0; m < kNumMicro; ++m) {
-                    const int r0 = chunk_row_begin + wg_row_off + m * kDeformMicroRows + group;
-                    const int r1 = r0 + 8;
-                    if (r0 < rows) output[static_cast<size_t>(r0) * width + col0] = c0[m] + b0;
-                    if (r1 < rows) output[static_cast<size_t>(r1) * width + col0] = c2[m] + b0;
-                }
-            }
-            if (col1 < width) {
                 const float b1 = tail_biases[bias_off + col1];
 #pragma unroll
                 for (int m = 0; m < kNumMicro; ++m) {
                     const int r0 = chunk_row_begin + wg_row_off + m * kDeformMicroRows + group;
                     const int r1 = r0 + 8;
-                    if (r0 < rows) output[static_cast<size_t>(r0) * width + col1] = c1[m] + b1;
-                    if (r1 < rows) output[static_cast<size_t>(r1) * width + col1] = c3[m] + b1;
+                    if (r0 < rows) {
+                        *reinterpret_cast<float2*>(output + static_cast<size_t>(r0) * 48 + col0) =
+                            make_float2(c0[m] + b0, c1[m] + b1);
+                    }
+                    if (r1 < rows) {
+                        *reinterpret_cast<float2*>(output + static_cast<size_t>(r1) * 48 + col0) =
+                            make_float2(c2[m] + b0, c3[m] + b1);
+                    }
+                }
+            } else {
+                if (col0 < width) {
+                    const float b0 = tail_biases[bias_off + col0];
+#pragma unroll
+                    for (int m = 0; m < kNumMicro; ++m) {
+                        const int r0 = chunk_row_begin + wg_row_off + m * kDeformMicroRows + group;
+                        const int r1 = r0 + 8;
+                        if (r0 < rows) output[static_cast<size_t>(r0) * width + col0] = c0[m] + b0;
+                        if (r1 < rows) output[static_cast<size_t>(r1) * width + col0] = c2[m] + b0;
+                    }
+                }
+                if (col1 < width) {
+                    const float b1 = tail_biases[bias_off + col1];
+#pragma unroll
+                    for (int m = 0; m < kNumMicro; ++m) {
+                        const int r0 = chunk_row_begin + wg_row_off + m * kDeformMicroRows + group;
+                        const int r1 = r0 + 8;
+                        if (r0 < rows) output[static_cast<size_t>(r0) * width + col1] = c1[m] + b1;
+                        if (r1 < rows) output[static_cast<size_t>(r1) * width + col1] = c3[m] + b1;
+                    }
+                }
+            }
+        } else if constexpr (Epilogue == DeformTailEpilogue::kLocalScratchOut) {
+            if (head == 4) {
+                const float b0 = tail_biases[bias_off + col0];
+                const float b1 = tail_biases[bias_off + col1];
+#pragma unroll
+                for (int m = 0; m < kNumMicro; ++m) {
+                    const int r_local0 = wg_row_off + m * kDeformMicroRows + group;
+                    const int r_local1 = r_local0 + 8;
+                    const int r0 = chunk_row_begin + r_local0;
+                    const int r1 = r0 + 8;
+                    if (r0 < rows) {
+                        *reinterpret_cast<float2*>(
+                            cta_scratch + r_local0 * kDeformDualScratchStride + 16 + col0) =
+                            make_float2(c0[m] + b0, c1[m] + b1);
+                    }
+                    if (r1 < rows) {
+                        *reinterpret_cast<float2*>(
+                            cta_scratch + r_local1 * kDeformDualScratchStride + 16 + col0) =
+                            make_float2(c2[m] + b0, c3[m] + b1);
+                    }
+                }
+            } else {
+                const int scratch_off = deform_head_scratch_offset(head);
+                if (col0 < width) {
+                    const float b0 = tail_biases[bias_off + col0];
+#pragma unroll
+                    for (int m = 0; m < kNumMicro; ++m) {
+                        const int r_local0 = wg_row_off + m * kDeformMicroRows + group;
+                        const int r_local1 = r_local0 + 8;
+                        const int r0 = chunk_row_begin + r_local0;
+                        const int r1 = r0 + 8;
+                        if (r0 < rows) {
+                            cta_scratch[r_local0 * kDeformDualScratchStride + scratch_off + col0] =
+                                c0[m] + b0;
+                        }
+                        if (r1 < rows) {
+                            cta_scratch[r_local1 * kDeformDualScratchStride + scratch_off + col0] =
+                                c2[m] + b0;
+                        }
+                    }
+                }
+                if (col1 < width) {
+                    const float b1 = tail_biases[bias_off + col1];
+#pragma unroll
+                    for (int m = 0; m < kNumMicro; ++m) {
+                        const int r_local0 = wg_row_off + m * kDeformMicroRows + group;
+                        const int r_local1 = r_local0 + 8;
+                        const int r0 = chunk_row_begin + r_local0;
+                        const int r1 = r0 + 8;
+                        if (r0 < rows) {
+                            cta_scratch[r_local0 * kDeformDualScratchStride + scratch_off + col1] =
+                                c1[m] + b1;
+                        }
+                        if (r1 < rows) {
+                            cta_scratch[r_local1 * kDeformDualScratchStride + scratch_off + col1] =
+                                c3[m] + b1;
+                        }
+                    }
+                }
+            }
+        } else {
+            if (head == 4) {
+                const float b0 = tail_biases[bias_off + col0];
+                const float b1 = tail_biases[bias_off + col1];
+#pragma unroll
+                for (int m = 0; m < kNumMicro; ++m) {
+                    const int r_local0 = wg_row_off + m * kDeformMicroRows + group;
+                    const int r_local1 = r_local0 + 8;
+                    const int r0 = chunk_row_begin + r_local0;
+                    const int r1 = r0 + 8;
+                    if (r0 < rows) {
+                        const float2 sc = *reinterpret_cast<const float2*>(
+                            cta_scratch + r_local0 * kDeformDualScratchStride + 16 + col0);
+                        const float2 bv = *reinterpret_cast<const float2*>(
+                            base_head + static_cast<size_t>(r0) * 48 + col0);
+                        *reinterpret_cast<float2*>(output + static_cast<size_t>(r0) * 48 + col0) =
+                            make_float2((bv.x + sc.x) + (c0[m] + b0),
+                                        (bv.y + sc.y) + (c1[m] + b1));
+                    }
+                    if (r1 < rows) {
+                        const float2 sc = *reinterpret_cast<const float2*>(
+                            cta_scratch + r_local1 * kDeformDualScratchStride + 16 + col0);
+                        const float2 bv = *reinterpret_cast<const float2*>(
+                            base_head + static_cast<size_t>(r1) * 48 + col0);
+                        *reinterpret_cast<float2*>(output + static_cast<size_t>(r1) * 48 + col0) =
+                            make_float2((bv.x + sc.x) + (c2[m] + b0),
+                                        (bv.y + sc.y) + (c3[m] + b1));
+                    }
+                }
+            } else if (head == 2) {
+                // Warp-uniform rotation L2 normalization: (col 0,1) on lane%4==0 and
+                // (col 2,3) on lane%4==1 exchange partial sums via xor-1 shuffle. All 32
+                // lanes of the active warp execute the shuffle unconditionally.
+                const bool valid_col = (col0 < 4);
+                const float b0 = valid_col ? tail_biases[bias_off + col0] : 0.0f;
+                const float b1 = valid_col ? tail_biases[bias_off + col1] : 0.0f;
+#pragma unroll
+                for (int m = 0; m < kNumMicro; ++m) {
+                    const int r_local0 = wg_row_off + m * kDeformMicroRows + group;
+                    const int r_local1 = r_local0 + 8;
+                    const int r0 = chunk_row_begin + r_local0;
+                    const int r1 = r0 + 8;
+
+                    float q0 = 0.0f;
+                    float q1 = 0.0f;
+                    if (valid_col && r0 < rows) {
+                        const float2 sc = *reinterpret_cast<const float2*>(
+                            cta_scratch + r_local0 * kDeformDualScratchStride + 8 + col0);
+                        const float2 bv = *reinterpret_cast<const float2*>(
+                            base_head + static_cast<size_t>(r0) * 4 + col0);
+                        q0 = (bv.x + sc.x) + (c0[m] + b0);
+                        q1 = (bv.y + sc.y) + (c1[m] + b1);
+                    }
+                    const float sq0 = q0 * q0 + q1 * q1;
+                    const float sum_sq0 = sq0 + __shfl_xor_sync(0xffffffff, sq0, 1);
+                    if (valid_col && r0 < rows) {
+                        const float inv_norm0 = 1.0f / fmaxf(sqrtf(sum_sq0), 1e-12f);
+                        *reinterpret_cast<float2*>(output + static_cast<size_t>(r0) * 4 + col0) =
+                            make_float2(q0 * inv_norm0, q1 * inv_norm0);
+                    }
+
+                    float p0 = 0.0f;
+                    float p1 = 0.0f;
+                    if (valid_col && r1 < rows) {
+                        const float2 sc = *reinterpret_cast<const float2*>(
+                            cta_scratch + r_local1 * kDeformDualScratchStride + 8 + col0);
+                        const float2 bv = *reinterpret_cast<const float2*>(
+                            base_head + static_cast<size_t>(r1) * 4 + col0);
+                        p0 = (bv.x + sc.x) + (c2[m] + b0);
+                        p1 = (bv.y + sc.y) + (c3[m] + b1);
+                    }
+                    const float sq1 = p0 * p0 + p1 * p1;
+                    const float sum_sq1 = sq1 + __shfl_xor_sync(0xffffffff, sq1, 1);
+                    if (valid_col && r1 < rows) {
+                        const float inv_norm1 = 1.0f / fmaxf(sqrtf(sum_sq1), 1e-12f);
+                        *reinterpret_cast<float2*>(output + static_cast<size_t>(r1) * 4 + col0) =
+                            make_float2(p0 * inv_norm1, p1 * inv_norm1);
+                    }
+                }
+            } else {
+                const int scratch_off = deform_head_scratch_offset(head);
+                auto apply_act = [head](float v) -> float {
+                    if (head == 1) return expf(v);
+                    if (head == 3) return 1.0f / (1.0f + expf(-v));
+                    return v;
+                };
+                if (col0 < width) {
+                    const float b0 = tail_biases[bias_off + col0];
+#pragma unroll
+                    for (int m = 0; m < kNumMicro; ++m) {
+                        const int r_local0 = wg_row_off + m * kDeformMicroRows + group;
+                        const int r_local1 = r_local0 + 8;
+                        const int r0 = chunk_row_begin + r_local0;
+                        const int r1 = r0 + 8;
+                        if (r0 < rows) {
+                            const float v =
+                                (base_head[static_cast<size_t>(r0) * width + col0] +
+                                 cta_scratch[r_local0 * kDeformDualScratchStride + scratch_off +
+                                             col0]) +
+                                (c0[m] + b0);
+                            output[static_cast<size_t>(r0) * width + col0] = apply_act(v);
+                        }
+                        if (r1 < rows) {
+                            const float v =
+                                (base_head[static_cast<size_t>(r1) * width + col0] +
+                                 cta_scratch[r_local1 * kDeformDualScratchStride + scratch_off +
+                                             col0]) +
+                                (c2[m] + b0);
+                            output[static_cast<size_t>(r1) * width + col0] = apply_act(v);
+                        }
+                    }
+                }
+                if (col1 < width) {
+                    const float b1 = tail_biases[bias_off + col1];
+#pragma unroll
+                    for (int m = 0; m < kNumMicro; ++m) {
+                        const int r_local0 = wg_row_off + m * kDeformMicroRows + group;
+                        const int r_local1 = r_local0 + 8;
+                        const int r0 = chunk_row_begin + r_local0;
+                        const int r1 = r0 + 8;
+                        if (r0 < rows) {
+                            const float v =
+                                (base_head[static_cast<size_t>(r0) * width + col1] +
+                                 cta_scratch[r_local0 * kDeformDualScratchStride + scratch_off +
+                                             col1]) +
+                                (c1[m] + b1);
+                            output[static_cast<size_t>(r0) * width + col1] = apply_act(v);
+                        }
+                        if (r1 < rows) {
+                            const float v =
+                                (base_head[static_cast<size_t>(r1) * width + col1] +
+                                 cta_scratch[r_local1 * kDeformDualScratchStride + scratch_off +
+                                             col1]) +
+                                (c3[m] + b1);
+                            output[static_cast<size_t>(r1) * width + col1] = apply_act(v);
+                        }
+                    }
                 }
             }
         }

@@ -279,3 +279,242 @@ def load_extension(variant: str = DEFAULT_VARIANT, verbose: bool = False):
         verbose=verbose,
     )
     return _CACHE[variant]
+# ---------------------------------------------------------------------------
+# Multi-model Deform evaluation variants (E-D3DGS & Deformable-3D-Gaussians)
+# ---------------------------------------------------------------------------
+
+# Mapping: variant -> dict of compile-time macros & flags for deform_models_kernels.cu
+ED3DGS_VARIANTS = {
+    # Upstream single-kernel dual-branch with PTX cp.async double-buffering (M sweep)
+    "ed3dgs_fused_v2_m16": {"kind": 1, "tile_rows": 16, "fast_math": False},
+    "ed3dgs_fused_v2_m32": {"kind": 1, "tile_rows": 32, "fast_math": False},
+    "ed3dgs_fused_v2_m64": {"kind": 1, "tile_rows": 64, "fast_math": False},
+    # Split single-branch reusing deform_mlp_v8_device.cuh + coalesced residual/activate merge
+    "ed3dgs_fused_v8_split_m32_fp16_d4": {
+        "kind": 2, "tile_rows": 32, "prec": 1, "warps": 4, "coop": 0, "fast_math": True,
+    },
+    "ed3dgs_fused_v8_split_m64_fp16_d4": {
+        "kind": 2, "tile_rows": 64, "prec": 1, "warps": 4, "coop": 0, "fast_math": True,
+    },
+    "ed3dgs_fused_v8_split_m64_fp16_d8c": {
+        "kind": 2, "tile_rows": 64, "prec": 1, "warps": 8, "coop": 1, "fast_math": True,
+    },
+    "ed3dgs_fused_v8_split_m64_fp32_d8c": {
+        "kind": 2, "tile_rows": 64, "prec": 0, "warps": 8, "coop": 1, "fast_math": True,
+    },
+    # Single-kernel dual-branch reusing DeformScratchV8 + FP32 Per-CTA L2 scratch (Persistent)
+    "ed3dgs_fused_v8_dual_m64_fp16_d4": {
+        "kind": 6, "tile_rows": 64, "prec": 1, "warps": 4, "coop": 0, "fast_math": True,
+    },
+    "ed3dgs_fused_v8_dual_m64_fp16_d4_c6": {
+        "kind": 6, "tile_rows": 64, "prec": 1, "warps": 4, "coop": 0, "min_blocks": 6, "fast_math": True,
+    },
+    "ed3dgs_fused_v8_dual_m64_fp16_d8c": {
+        "kind": 6, "tile_rows": 64, "prec": 1, "warps": 8, "coop": 1, "fast_math": True,
+    },
+    "ed3dgs_fused_v8_dual_m64_fp16_d8c_c4": {
+        "kind": 6, "tile_rows": 64, "prec": 1, "warps": 8, "coop": 1, "min_blocks": 4, "fast_math": True,
+    },
+    "ed3dgs_fused_v8_dual_m64_fp16_d8c_c5": {
+        "kind": 6, "tile_rows": 64, "prec": 1, "warps": 8, "coop": 1, "min_blocks": 5, "fast_math": True,
+    },
+}
+
+D3DGS_VARIANTS = {
+    # Decoupled FP32 timenet + coalesced 10-freq sincosf PE pack -> [N, 96] FP16
+    "d3dgs_prefix_solo": {"kind": 3, "fast_math": False},
+    # Upstream MlpScratch + WmmaTrunkThreads + WmmaHeads (M x warps sweep)
+    "d3dgs_fused_upstream_m16_d4": {"kind": 4, "tile_rows": 16, "threads": 128, "fast_math": False},
+    "d3dgs_fused_upstream_m16_d8": {"kind": 4, "tile_rows": 16, "threads": 256, "fast_math": False},
+    "d3dgs_fused_upstream_m32_d4": {"kind": 4, "tile_rows": 32, "threads": 128, "fast_math": False},
+    "d3dgs_fused_upstream_m32_d8": {"kind": 4, "tile_rows": 32, "threads": 256, "fast_math": False},
+    "d3dgs_fused_upstream_m64_d4": {"kind": 4, "tile_rows": 64, "threads": 128, "fast_math": False},
+    "d3dgs_fused_upstream_m64_d8": {"kind": 4, "tile_rows": 64, "threads": 256, "fast_math": False},
+    # Compact v8 (ping-pong FP16 SMEM + mma.sync register weight reuse + direct-reg head)
+    "d3dgs_fused_v8_m32_d4":  {"kind": 5, "tile_rows": 32, "warps": 4, "split_layer": 0, "fast_math": True},
+    "d3dgs_fused_v8_m64_d4":  {"kind": 5, "tile_rows": 64, "warps": 4, "split_layer": 0, "fast_math": True},
+    "d3dgs_fused_v8_m32_d8c": {"kind": 5, "tile_rows": 32, "warps": 8, "split_layer": 0, "fast_math": True},
+    "d3dgs_fused_v8_m64_d8c": {"kind": 5, "tile_rows": 64, "warps": 8, "split_layer": 0, "fast_math": True},
+    # Segmented 2-stage v8 (winning m64_d8c morphology: 4+4 and 2+6 splits)
+    "d3dgs_fused_v8_split_4_4": {"kind": 5, "tile_rows": 64, "warps": 8, "split_layer": 4, "fast_math": True},
+    "d3dgs_fused_v8_split_2_6": {"kind": 5, "tile_rows": 64, "warps": 8, "split_layer": 2, "fast_math": True},
+}
+
+DEFORM_MODEL_VARIANTS = tuple(ED3DGS_VARIANTS.keys()) + tuple(D3DGS_VARIANTS.keys())
+_DEFORM_MODEL_CACHE = {}
+
+
+def load_deform_model_extension(variant: str, verbose: bool = False):
+    """Compile (on first use) and return the PyBind11 module for a multi-model Deform variant."""
+    all_specs = {**ED3DGS_VARIANTS, **D3DGS_VARIANTS}
+    if variant not in all_specs:
+        raise ValueError(f"Unknown deform model variant '{variant}'. Expected one of: {list(all_specs.keys())}")
+    if variant in _DEFORM_MODEL_CACHE:
+        return _DEFORM_MODEL_CACHE[variant]
+
+    from torch.utils.cpp_extension import load as jit_load
+
+    spec = all_specs[variant]
+    root = Path(__file__).resolve().parent
+    csrc = root / "csrc"
+    sources = [
+        str(csrc / "bindings_deform_models.cpp"),
+        str(csrc / "deform_models_kernels.cu"),
+    ]
+    cuda_flags = [
+        "-O3",
+        "-lineinfo",
+        "-U__CUDA_NO_HALF_CONVERSIONS__",
+        f"-DGSPLAT_DM_KIND={spec['kind']}",
+        "--ptxas-options=-v",
+    ]
+    if spec.get("fast_math", False):
+        cuda_flags.append("--use_fast_math")
+    if "tile_rows" in spec:
+        cuda_flags.append(f"-DGSPLAT_DM_TILE_ROWS={spec['tile_rows']}")
+    if "threads" in spec:
+        cuda_flags.append(f"-DGSPLAT_DM_THREADS={spec['threads']}")
+    if "prec" in spec:
+        cuda_flags.append(f"-DGSPLAT_DM_BACKBONE_PREC={spec['prec']}")
+    if "warps" in spec:
+        cuda_flags.append(f"-DGSPLAT_DM_DEFORM_WARPS={spec['warps']}")
+    if "coop" in spec:
+        cuda_flags.append(f"-DGSPLAT_DM_DEFORM_COOP_MODE={spec['coop']}")
+    if "split_layer" in spec:
+        cuda_flags.append(f"-DGSPLAT_DM_SPLIT_LAYER={spec['split_layer']}")
+    if "min_blocks" in spec:
+        cuda_flags.append(f"-DGSPLAT_DM_MIN_BLOCKS={spec['min_blocks']}")
+
+    _DEFORM_MODEL_CACHE[variant] = jit_load(
+        name=f"gsplat_ca_bench_{variant}",
+        sources=sources,
+        extra_include_paths=[str(csrc / "include")],
+        extra_cflags=["-O3"],
+        extra_cuda_cflags=cuda_flags,
+        verbose=verbose,
+    )
+    return _DEFORM_MODEL_CACHE[variant]
+
+
+# ---------------------------------------------------------------------------
+# Multi-model Colocation variants (E-D3DGS v8_dual & D3DGS v8 + Raster v8)
+# ---------------------------------------------------------------------------
+
+ED3DGS_COLOC_VARIANTS = {
+    "ed3dgs_coloc_v8_r8_b64_m64_fp16_c4": {
+        "model": "ed3dgs",
+        "raster_warps": 8,
+        "raster_batch": 64,
+        "tile_rows": 64,
+        "deform_warps": 4,
+        "coop": 0,
+        "prec": 1,
+        "min_blocks": 4,
+    },
+    "ed3dgs_coloc_v8_r4_b32_m64_fp16_c4": {
+        "model": "ed3dgs",
+        "raster_warps": 4,
+        "raster_batch": 32,
+        "tile_rows": 64,
+        "deform_warps": 4,
+        "coop": 0,
+        "prec": 1,
+        "min_blocks": 4,
+    },
+    "ed3dgs_coloc_v8_r4_b32_m64_fp16_c5": {
+        "model": "ed3dgs",
+        "raster_warps": 4,
+        "raster_batch": 32,
+        "tile_rows": 64,
+        "deform_warps": 4,
+        "coop": 0,
+        "prec": 1,
+        "min_blocks": 5,
+    },
+    "ed3dgs_coloc_v8_r4_b32_m64_fp16_c6": {
+        "model": "ed3dgs",
+        "raster_warps": 4,
+        "raster_batch": 32,
+        "tile_rows": 64,
+        "deform_warps": 4,
+        "coop": 0,
+        "prec": 1,
+        "min_blocks": 6,
+    },
+}
+
+D3DGS_COLOC_VARIANTS = {
+    "d3dgs_coloc_v8_r4_b32_m64_d8c_c3": {
+        "model": "d3dgs",
+        "raster_warps": 4,
+        "raster_batch": 32,
+        "tile_rows": 64,
+        "deform_warps": 8,
+        "coop": 1,
+        "min_blocks": 3,
+    },
+    "d3dgs_coloc_v8_r4_b32_m64_d8c_c2": {
+        "model": "d3dgs",
+        "raster_warps": 4,
+        "raster_batch": 32,
+        "tile_rows": 64,
+        "deform_warps": 8,
+        "coop": 1,
+        "min_blocks": 2,
+    },
+}
+COLOC_VARIANTS = tuple(ED3DGS_COLOC_VARIANTS.keys()) + tuple(D3DGS_COLOC_VARIANTS.keys())
+_COLOC_CACHE = {}
+
+
+def load_coloc_extension(variant: str, verbose: bool = False):
+    """Compile (on first use) and return the PyBind11 module for a multi-model Colocation variant."""
+    all_specs = {**ED3DGS_COLOC_VARIANTS, **D3DGS_COLOC_VARIANTS}
+    if variant not in all_specs:
+        raise ValueError(
+            f"Unknown coloc variant '{variant}'. Expected one of: {list(all_specs.keys())}"
+        )
+    if variant in _COLOC_CACHE:
+        return _COLOC_CACHE[variant]
+
+    from torch.utils.cpp_extension import load as jit_load
+
+    spec = all_specs[variant]
+    root = Path(__file__).resolve().parent
+    csrc = root / "csrc"
+    if spec["model"] == "ed3dgs":
+        sources = [
+            str(csrc / "bindings_ed3dgs_coloc.cpp"),
+            str(csrc / "ed3dgs_coloc_v8_kernels.cu"),
+        ]
+    else:
+        sources = [
+            str(csrc / "bindings_d3dgs_coloc.cpp"),
+            str(csrc / "d3dgs_coloc_v8_kernels.cu"),
+        ]
+
+    cuda_flags = [
+        "-O3",
+        "--use_fast_math",
+        "-lineinfo",
+        "-U__CUDA_NO_HALF_CONVERSIONS__",
+        f"-DGSPLAT_COLOC_RASTER_WARPS={spec['raster_warps']}",
+        f"-DGSPLAT_COLOC_RASTER_BATCH_SIZE={spec['raster_batch']}",
+        f"-DGSPLAT_COLOC_DEFORM_TILE_ROWS={spec['tile_rows']}",
+        f"-DGSPLAT_COLOC_DEFORM_WARPS={spec['deform_warps']}",
+        f"-DGSPLAT_COLOC_DEFORM_COOP_MODE={spec['coop']}",
+        f"-DGSPLAT_COLOC_MIN_BLOCKS={spec['min_blocks']}",
+        "--ptxas-options=-v",
+    ]
+    if "prec" in spec:
+        cuda_flags.append(f"-DGSPLAT_COLOC_BACKBONE_PREC={spec['prec']}")
+
+    _COLOC_CACHE[variant] = jit_load(
+        name=f"gsplat_ca_bench_{variant}",
+        sources=sources,
+        extra_include_paths=[str(csrc / "include")],
+        extra_cflags=["-O3"],
+        extra_cuda_cflags=cuda_flags,
+        verbose=verbose,
+    )
+    return _COLOC_CACHE[variant]
