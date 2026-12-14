@@ -12,7 +12,7 @@ import torch.nn.init as init
 from utils.graphics_utils import apply_rotation, batch_quaternion_multiply
 from scene.hexplane import HexPlaneField
 from scene.grid import DenseGrid
-from scene.fp16_heads import FP16HeadLinear
+from scene.fp16_heads import FP16HeadLinear, prepare_hidden, run_head
 # from scene.grid import HashHexPlane
 class Deformation(nn.Module):
     def __init__(self, D=8, W=256, input_ch=27, input_ch_time=9, grid_pe=0, skips=[], args=None):
@@ -103,18 +103,18 @@ class Deformation(nn.Module):
             mask = self.empty_voxel(rays_pts_emb[:,:3])
         else:
             mask = torch.ones_like(opacity_emb[:,0]).unsqueeze(-1)
-        # breakpoint()
+        hidden = prepare_hidden(hidden)
         if self.args.no_dx:
             pts = rays_pts_emb[:,:3]
         else:
-            dx = self.pos_deform(hidden)
+            dx = run_head(self.pos_deform, hidden)
             pts = torch.zeros_like(rays_pts_emb[:,:3])
             pts = rays_pts_emb[:,:3]*mask + dx
         if self.args.no_ds :
             
             scales = scales_emb[:,:3]
         else:
-            ds = self.scales_deform(hidden)
+            ds = run_head(self.scales_deform, hidden)
 
             scales = torch.zeros_like(scales_emb[:,:3])
             scales = scales_emb[:,:3]*mask + ds
@@ -122,7 +122,7 @@ class Deformation(nn.Module):
         if self.args.no_dr :
             rotations = rotations_emb[:,:4]
         else:
-            dr = self.rotations_deform(hidden)
+            dr = run_head(self.rotations_deform, hidden)
 
             rotations = torch.zeros_like(rotations_emb[:,:4])
             if self.args.apply_rotation:
@@ -133,14 +133,14 @@ class Deformation(nn.Module):
         if self.args.no_do :
             opacity = opacity_emb[:,:1] 
         else:
-            do = self.opacity_deform(hidden) 
+            do = run_head(self.opacity_deform, hidden)
           
             opacity = torch.zeros_like(opacity_emb[:,:1])
             opacity = opacity_emb[:,:1]*mask + do
         if self.args.no_dshs:
             shs = shs_emb
         else:
-            dshs = self.shs_deform(hidden).reshape([shs_emb.shape[0],16,3])
+            dshs = run_head(self.shs_deform, hidden).reshape([shs_emb.shape[0],16,3])
 
             shs = torch.zeros_like(shs_emb)
             # breakpoint()
