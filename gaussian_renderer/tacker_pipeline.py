@@ -75,12 +75,12 @@ def _deployment_target_from_environment():
 
     cuda_arch = os.environ.get("TACKER_CUDA_ARCH", "sm_86").strip().lower()
     if (
-        len(cuda_arch) != 5
+        len(cuda_arch) not in (5, 6)
         or not cuda_arch.startswith("sm_")
         or not cuda_arch[3:].isdigit()
     ):
-        raise RuntimeError("TACKER_CUDA_ARCH must use the form sm_XX")
-    compute_capability = [int(cuda_arch[3]), int(cuda_arch[4])]
+        raise RuntimeError("TACKER_CUDA_ARCH must use the form sm_XX or sm_XXX")
+    compute_capability = [int(cuda_arch[3:-1]), int(cuda_arch[-1])]
     default_gpu_name = (
         "NVIDIA RTX A6000" if cuda_arch == "sm_86" else None
     )

@@ -1,0 +1,37 @@
+# Thor inference environment. Source env.sh, then run uv sync --locked.
+[project]
+name = "dynamic-4dgs-inference"
+version = "0.1.0"
+requires-python = ">=3.10,<3.11"
+dependencies = [
+    "torch==2.12.0+cu130",
+    "torchvision==0.27.0+cu130",
+    "numpy==1.26.4",
+    "pillow",
+    "scipy",
+    "matplotlib",
+    "plyfile==1.0.3",
+    "tqdm",
+    "opencv-python-headless<4.12",
+    "imageio[ffmpeg]",
+    "gsplat==1.5.3",
+    "ninja",
+    "packaging",
+    "setuptools<82",
+    "wheel",
+    "simple-knn",
+    "tacker-4dgs-head",
+    "diff-gaussian-rasterization",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'aarch64'"]
+no-build-isolation-package = ["simple-knn", "tacker-4dgs-head", "diff-gaussian-rasterization"]
+
+[tool.uv.sources]
+torch = { path = "/data/zyguo/torch_package/torch-2.12/torch-2.12.0+cu130-cp310-cp310-manylinux_2_28_aarch64.whl" }
+torchvision = { path = "/data/zyguo/torch_package/torch-2.12/torchvision-0.27.0+cu130-cp310-cp310-manylinux_2_28_aarch64.whl" }
+simple-knn = { path = "submodules/simple-knn" }
+tacker-4dgs-head = { path = "tacker_ext" }
+diff-gaussian-rasterization = { path = "submodules/depth-diff-gaussian-rasterization" }
