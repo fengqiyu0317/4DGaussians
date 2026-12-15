@@ -36,7 +36,7 @@ class Renderer:
             self.static = load_extension(STATIC)
         self.active = False
 
-    def sequence(self, arm, indices, inject=None):
+    def sequence(self, arm, indices, inject=None, *, check=True):
         if self.active or arm not in self.arms or len(arm) != 1 or torch.is_grad_enabled():
             raise RuntimeError("Expected a supported, non-reentrant inference sequence")
         indices = list(indices)
@@ -49,7 +49,8 @@ class Renderer:
         self.active = True
         try:
             yield from self._run(arm, indices, main, worker, inject)
-            self.trace["counts"] = validate_trace(self.a.model, arm, indices, self.trace)
+            if check:
+                self.trace["counts"] = validate_trace(self.a.model, arm, indices, self.trace)
         finally:
             main.wait_stream(worker)
             self.active = False
