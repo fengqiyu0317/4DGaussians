@@ -193,7 +193,7 @@ gsplat_ed3dgs::Ed3dgsDualV8Params prepare_ed3dgs(
 
     gsplat_ed3dgs::Ed3dgsDualV8Params p{};
     const float qnan = std::numeric_limits<float>::quiet_NaN();
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < gsplat_v8::kActiveHeads; ++i) {
         Tensor o = at::empty_like(d[i]);
         if (fill_nan) {
             o.fill_(qnan);

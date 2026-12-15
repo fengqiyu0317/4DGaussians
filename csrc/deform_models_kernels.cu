@@ -735,7 +735,7 @@ std::vector<Tensor> deform_model_forward(const std::vector<Tensor>& inputs) {
     std::vector<Tensor> outputs;
     outputs.reserve(5);
     gsplat_ed3dgs::Ed3dgsDualV8Params p{};
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < gsplat_v8::kActiveHeads; ++i) {
         outputs.push_back(at::empty_like(inputs[i]));
         p.base[i] = inputs[i].data_ptr<float>();
         p.output[i] = outputs[i].data_ptr<float>();

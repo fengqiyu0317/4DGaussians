@@ -138,7 +138,12 @@ _CACHE = {}
 
 def load_extension(variant: str = DEFAULT_VARIANT, verbose: bool = False):
     """Compile (on first use) and return the PyBind11 module for a kernel variant."""
-    if variant not in VARIANTS:
+    # Fig. 3 geometry-only specializations have a distinct input/output ABI.
+    base = variant.removeprefix("dnerf_")
+    if variant != base and base not in ("deform_v8_m64_fp32", "fused_v8_pers_r8_b32_m64_fp32_c4"):
+        raise ValueError("Unsupported D-NeRF 4DGS kernel")
+    flags = ["-DGSPLAT_DNERF_4D", "-DGSPLAT_DNERF_GEOMETRY"] if variant != base else []
+    if base not in VARIANTS:
         raise ValueError(f"Unknown variant '{variant}'. Expected one of: {VARIANTS}")
     if variant in _CACHE:
         return _CACHE[variant]
@@ -148,8 +153,8 @@ def load_extension(variant: str = DEFAULT_VARIANT, verbose: bool = False):
     root = Path(__file__).resolve().parent
     csrc = root / "csrc"
 
-    if variant in DEFORM_V8_VARIANTS:
-        tile_rows, prec_code, reuse_weights = DEFORM_V8_VARIANTS[variant]
+    if base in DEFORM_V8_VARIANTS:
+        tile_rows, prec_code, reuse_weights = DEFORM_V8_VARIANTS[base]
         sources = [
             str(csrc / "bindings_v8.cpp"),
             str(csrc / "fused_v8_kernels.cu"),
@@ -168,7 +173,7 @@ def load_extension(variant: str = DEFAULT_VARIANT, verbose: bool = False):
             sources=sources,
             extra_include_paths=[str(csrc / "include")],
             extra_cflags=["-O3"],
-            extra_cuda_cflags=cuda_flags,
+            extra_cuda_cflags=cuda_flags + flags,
             verbose=verbose,
         )
         return _CACHE[variant]
@@ -194,13 +199,13 @@ def load_extension(variant: str = DEFAULT_VARIANT, verbose: bool = False):
             sources=sources,
             extra_include_paths=[str(csrc / "include")],
             extra_cflags=["-O3"],
-            extra_cuda_cflags=cuda_flags,
+            extra_cuda_cflags=cuda_flags + flags,
             verbose=verbose,
         )
         return _CACHE[variant]
 
-    if variant in FUSED_V8_VARIANTS:
-        spec = FUSED_V8_VARIANTS[variant]
+    if base in FUSED_V8_VARIANTS:
+        spec = FUSED_V8_VARIANTS[base]
         raster_warps, batch_size, tile_rows, prec_code, sched_mode, min_blocks = spec[:6]
         chunk_rows = spec[6] if len(spec) > 6 else tile_rows
         deform_warps = spec[7] if len(spec) > 7 else 4
@@ -233,7 +238,7 @@ def load_extension(variant: str = DEFAULT_VARIANT, verbose: bool = False):
             sources=sources,
             extra_include_paths=[str(csrc / "include")],
             extra_cflags=["-O3"],
-            extra_cuda_cflags=cuda_flags,
+            extra_cuda_cflags=cuda_flags + flags,
             verbose=verbose,
         )
         return _CACHE[variant]
@@ -347,14 +352,19 @@ _DEFORM_MODEL_CACHE = {}
 def load_deform_model_extension(variant: str, verbose: bool = False):
     """Compile (on first use) and return the PyBind11 module for a multi-model Deform variant."""
     all_specs = {**ED3DGS_VARIANTS, **D3DGS_VARIANTS}
-    if variant not in all_specs:
+    base = variant.removeprefix("dnerf_")
+    if base != variant and base not in ("ed3dgs_fused_v8_dual_m64_fp16_d4_c6",
+                                        "ed3dgs_coloc_v8_r4_b32_m64_fp16_c5",
+                                        "ed3dgs_coloc_v8_r4_b32_m64_fp16_c6"):
+        raise ValueError("Unsupported D-NeRF E-D3DGS kernel")
+    if base not in all_specs:
         raise ValueError(f"Unknown deform model variant '{variant}'. Expected one of: {list(all_specs.keys())}")
     if variant in _DEFORM_MODEL_CACHE:
         return _DEFORM_MODEL_CACHE[variant]
 
     from torch.utils.cpp_extension import load as jit_load
 
-    spec = all_specs[variant]
+    spec = all_specs[base]
     root = Path(__file__).resolve().parent
     csrc = root / "csrc"
     sources = [
@@ -385,6 +395,8 @@ def load_deform_model_extension(variant: str, verbose: bool = False):
     if "min_blocks" in spec:
         cuda_flags.append(f"-DGSPLAT_DM_MIN_BLOCKS={spec['min_blocks']}")
 
+    if variant != base:
+        cuda_flags.append("-DGSPLAT_DNERF_GEOMETRY")
     _DEFORM_MODEL_CACHE[variant] = jit_load(
         name=f"gsplat_ca_bench_{variant}",
         sources=sources,
@@ -470,7 +482,12 @@ _COLOC_CACHE = {}
 def load_coloc_extension(variant: str, verbose: bool = False):
     """Compile (on first use) and return the PyBind11 module for a multi-model Colocation variant."""
     all_specs = {**ED3DGS_COLOC_VARIANTS, **D3DGS_COLOC_VARIANTS}
-    if variant not in all_specs:
+    base = variant.removeprefix("dnerf_")
+    if base != variant and base not in ("ed3dgs_fused_v8_dual_m64_fp16_d4_c6",
+                                        "ed3dgs_coloc_v8_r4_b32_m64_fp16_c5",
+                                        "ed3dgs_coloc_v8_r4_b32_m64_fp16_c6"):
+        raise ValueError("Unsupported D-NeRF E-D3DGS kernel")
+    if base not in all_specs:
         raise ValueError(
             f"Unknown coloc variant '{variant}'. Expected one of: {list(all_specs.keys())}"
         )
@@ -479,7 +496,7 @@ def load_coloc_extension(variant: str, verbose: bool = False):
 
     from torch.utils.cpp_extension import load as jit_load
 
-    spec = all_specs[variant]
+    spec = all_specs[base]
     root = Path(__file__).resolve().parent
     csrc = root / "csrc"
     if spec["model"] == "ed3dgs":
@@ -509,6 +526,8 @@ def load_coloc_extension(variant: str, verbose: bool = False):
     if "prec" in spec:
         cuda_flags.append(f"-DGSPLAT_COLOC_BACKBONE_PREC={spec['prec']}")
 
+    if variant != base:
+        cuda_flags.append("-DGSPLAT_DNERF_GEOMETRY")
     _COLOC_CACHE[variant] = jit_load(
         name=f"gsplat_ca_bench_{variant}",
         sources=sources,
