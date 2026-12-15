@@ -72,7 +72,7 @@
 | --- | --- | --- | --- |
 | `blocks` | `0` | 全部 Coloc | Persistent 模式下 `0` 自动采用 `SM数 × active_ctas_per_sm`（推荐默认，即最优平台点）；非零值用于手动指定常驻 CTA 数 |
 | `mode` | `2` | 全部 Coloc | `0`=壳内仅 Raster、`1`=壳内仅 Deform、**`2`=完整异构 Colocation（推理默认）**、`3`=同扩展独立核串行、`4`=仅独立 Raster、`5`=仅独立 Deform |
-| `early_stop_mode` | `0` | E-D3DGS / D3DGS Coloc | 3-slot 无竞态早停 bitmask：`0`=关闭（不发尾核）；`1`（`bit0`）=Deform 先完时早停并发 Raster 尾核；`2`（`bit1`）=Raster 先完时早停并发 Deform 尾核；`3`=双向早停。**仅当两路负载显著失衡且采用 `r8` 或低占用率（如 `c2`）时启用 `3`；均衡冠军配置保持 `0`** |
+| `early_stop_mode` | `0` | E-D3DGS / D3DGS Coloc | 早停掩码仅在 `mode=2` 时生效。`0` 关闭早停，不启动尾核。`1`（`bit0`）允许在 Raster 队列耗尽时停止领取新的 Deform tile。`2`（`bit1`）允许在 Deform 队列耗尽时停止领取新的 Raster tile。`3` 同时启用两个方向。达到 `min_stop_tiles` 阈值并触发早停后，未领取的 tile 由同一 CUDA 流上随后执行的对应尾核处理。**仅当两路负载显著失衡且采用 `r8` 或低占用率（如 `c2`）时启用 `3`。均衡冠军配置保持 `0`。** |
 | `min_stop_tiles` | `0` | E-D3DGS / D3DGS Coloc | 触发早停所需的最小剩余 tile 数；`0` 表示只要另一路已空即允许早停（尾核开销约 `6 µs`） |
 | `candidate_aware` | `True` | 仅 4DGS `static` | 仅在 `static` 调度下按 tile 候选高斯数映射 Deform 工作；`pers` 模式下无作用 |
 | `profile` | `False` | 全部 Coloc | 为每个 CTA 采集片上 `clock64()` 起止时间戳，返回额外 timing tensor 计算精确 `overlap%`。**正式推理务必保持 `False`** |
