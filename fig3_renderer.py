@@ -26,6 +26,14 @@ class Renderer:
         self.a = adapter
         self.worker = torch.cuda.Stream()
         self.arms = groups(adapter.model, arms)
+        adapter.meta["pipeline"] = dict(
+            implementation="fig3_renderer", prefix_slots=2 if adapter.model == "4dgs" else 0,
+            raster=RASTER if any(k in "CDEF" for k in arms) else NATIVE,
+            fusion=STATIC if "F" in arms else None, candidate_aware="F" in arms,
+            deform_precision=("FP32 backbone, FP16 packed heads" if adapter.model == "4dgs"
+                              else "v8 mixed FP16/FP32"),
+            graph_scope="HexPlane only" if adapter.model == "4dgs" else "none",
+            dynamic_scheduler=False, fallback_policy="abort")
         self.w, self.h = adapter.width, adapter.height
         if any(k != "A" for k in arms):
             load = load_extension if adapter.model == "4dgs" else load_deform_model_extension

@@ -2,6 +2,11 @@
 
 Standalone microbenchmark repository for fused `gsplat` rasterization and Deform MLP CUDA kernels extracted from `4DGaussians`.
 
+For live checkpoints, 50-frame throughput, dual-stream comparisons, late pose
+injection and external optical events, see [Fig. 3 end-to-end](FIG3_E2E.md).
+The snapshot groups below have their own labels. In the end-to-end protocol
+E is dual-stream and F is static fusion.
+
 ## Layout
 
 ### Legacy `tensor_v7_ca` Baseline

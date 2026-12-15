@@ -158,10 +158,12 @@ def main():
                queue_depth=1, display=args.display, seed=args.seed, shift=args.shift,
                views=[dict(id=i+1, matrix=p.tolist(), sha256=digest(p)) for i,p in enumerate(poses)],
                clock="perf_counter_ns", sync="CUDA Event.synchronize after RGB+D", trials={})
+    print("Run", run["run_id"], "clock", run["clock"], flush=True)
     display = Display(a) if args.display else None
     try:
         for arm in arms:
             fixed = fixed_check(renderer, arm, poses, mapping)
+            print("Starting", arm, "samples", count, flush=True)
             result = capture(renderer, arm, indices, poses, mapping, display,
                              round(args.period_ms*1e6), args.check_only)
             run["trials"][arm] = dict(fixed=fixed, **result)
