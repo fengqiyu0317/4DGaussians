@@ -88,6 +88,37 @@ python3 summarize_fig3.py .cache/fig3/sm_87.json .cache/fig3/sm_110.json \
   --csv-out .cache/fig3/both.csv
 ```
 
+## Real E-D3DGS and Deformable 3DGS pairs
+
+Export once per model with its own trained checkpoint, original source tree,
+gsplat and a cam00 camera JSON (width, height, R, T, FoVx, FoVy, scene,
+camera, times). The N3DV non-Blender path uses 63 spatial and 21 time features.
+Zero padding follows the 84 features in both the input and the skip branch.
+The exporter checks the FP32 reference against the original network at t+1.
+Use trusted model code and keep datasets, snapshots and outputs private.
+
+```bash
+source env.sh
+python3 dump_real_pairs.py --model ed3dgs --source "$ED_REPO" \
+  --checkpoint "$ED_CKPT" --camera "$ED_CAMERA" --iteration 80000 --out .cache/ed
+python3 dump_real_pairs.py --model d3dgs --source "$D_REPO" \
+  --checkpoint "$D_CKPT" --camera "$D_CAMERA" --iteration 40000 --out .cache/d
+# Copy the same snapshot directories to each device before timing.
+python3 bench_real_pairs.py --input .cache/ed --json-out .cache/ed.json
+python3 bench_real_pairs.py --input .cache/d --json-out .cache/d.json
+```
+
+The runner checks file and packed operand hashes. Arm A pairs v7 raster with
+the prepared PyTorch FP32 deformation reference. B pairs v7 raster with the
+model-specific v8 mixed-precision deformation. C, D and F use both v8 operators
+in serial, fork/join dual-stream and persistent fused mode, respectively.
+These extensions have no static fused arm E. Compare D and F to C to isolate
+scheduling. A to B includes precision and implementation changes. Input
+preparation, projection, sorting, graph capture and verification stay outside
+the event interval. Each measured graph produces RGB+D and all deformation
+heads. The runner checks tile counts, finite writes and exact scheduling
+equivalence, and reports FP32 errors separately per head.
+
 ## Original single-variant usage on Thor
 
 ```bash
