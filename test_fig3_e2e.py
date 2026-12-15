@@ -173,6 +173,27 @@ class TestDynamicDispatch(unittest.TestCase):
 
 
 class TestFig3(unittest.TestCase):
+    def test_benchmark_rounds_without_cli(self):
+        fake = MagicMock()
+        spec = spec_from_file_location("test_benchmark", Path(__file__).with_name("bench_fig3_e2e.py"))
+        bench = module_from_spec(spec)
+        with patch.dict("sys.modules", torch=fake, fig3_adapter=MagicMock(),
+                        fig3_renderer=MagicMock(), verify_fig3_e2e=MagicMock()):
+            spec.loader.exec_module(bench)
+        for dataset, length in [("n3dv", 50), ("dnerf", 20)]:
+            engine = MagicMock()
+            engine.a.meta = {"dataset":dataset}
+            engine.a.model = "4dgs"
+            engine.sequence.return_value = list(range(length))
+            bench.validate_trace = MagicMock(return_value={})
+            bench.write = MagicMock()
+            with patch("builtins.print"):
+                bench.run(engine, "G", 1, Path("unused"))
+            self.assertEqual(engine.sequence.call_count, 7)
+            self.assertEqual(bench.validate_trace.call_count, 6)
+            self.assertEqual(bench.validate_trace.call_args.args[:3], ("4dgs", "G", list(range(length))))
+            self.assertEqual(len(bench.write.call_args.args[1]["rounds"]), 6)
+
     def test_group_contract(self):
         self.assertEqual(groups("4dgs"), "ABCDEFG")
         self.assertEqual(groups("4dgs", pose=True), "CEFG")

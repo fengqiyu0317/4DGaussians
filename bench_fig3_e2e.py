@@ -39,7 +39,7 @@ def run(renderer, arms, warmup, out):
             torch.cuda.synchronize()
             elapsed = time.perf_counter_ns() - start
             del image
-            renderer.trace["counts"] = validate_trace(args.model, arm, indices, renderer.trace)
+            renderer.trace["counts"] = validate_trace(renderer.a.model, arm, indices, renderer.trace)
             trials.append(dict(arm=arm, total_ns=elapsed, trace=renderer.trace))
         rounds.append(trials)
         print(f"Round {r+1} complete", flush=True)
