@@ -46,6 +46,11 @@ source env.sh
 python3 bench_fig3.py --input inputs/flame_steak_cam00_5f.pt
 ```
 
+For an independent checkpoint audit with NumPy and plyfile installed, run
+`python3 verify_4dgs.py --input inputs/flame_steak_cam00_5f.pt --checkpoint "$CKPT4" --json-out .cache/audit4.json`.
+It repacks all six weight tensors, reconstructs t+1 HexPlane features from
+the PLY and compares the common v7/v8 MLP results with the original FP32 weights.
+
 | Arm | Raster | Deform | Execution | Compare with |
 | --- | --- | --- | --- | --- |
 | A | v7 wide | v7 | Same stream, mode 3 | Reference |
