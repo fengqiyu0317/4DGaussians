@@ -21,7 +21,7 @@ def linear(x, weights, key):
     return F.linear(x, weights[key + ".weight"], weights[key + ".bias"])
 
 
-def ed_operands(base, weights, temporal):
+def ed_operands(base, weights, temporal, *, geometry=False):
     xyz, scale, rot, opacity, sh, emb = base
     n = len(xyz)
     # Hooks in the source network capture the actual vectors after offset and interpolation.
@@ -30,11 +30,12 @@ def ed_operands(base, weights, temporal):
         for suffix, t in zip(("_c", "_f"), temporal):
             x = torch.cat([t.expand(n, -1), emb], dim=1)
             hidden = linear(x, weights, "feature_out" + suffix + ".0")
-            for i, head in enumerate(E_HEADS):
+            for i, head in enumerate(E_HEADS[:3] if geometry else E_HEADS):
                 prefix = head + suffix
                 h = linear(F.relu(hidden), weights, prefix + ".1")
                 state[i] = state[i] + linear(F.relu(h), weights, prefix + ".3")
-        return state[0], state[1].exp(), F.normalize(state[2], dim=-1), state[3].sigmoid(), state[4]
+        active = (state[0], state[1].exp(), F.normalize(state[2], dim=-1))
+        return active if geometry else (*active, state[3].sigmoid(), state[4])
 
     def branches(key):
         return torch.stack([weights[key.format(s)] for s in ("_c", "_f")])

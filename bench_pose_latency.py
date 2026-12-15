@@ -8,7 +8,7 @@ import uuid
 import torch
 
 from fig3_adapter import Adapter
-from fig3_protocol import SCHEMA, groups, parser, write
+from fig3_protocol import SCHEMA, sequence_length, groups, parser, write
 from fig3_renderer import Renderer
 from verify_fig3_e2e import metrics
 
@@ -32,7 +32,7 @@ def trajectory(base, count, seed, shift):
     return poses, mapping
 
 
-def reference_check(renderer, arm, indices, poses, mapping, rows, outputs):
+def reference_check(renderer, arm, indices, poses, mapping, rows, outputs, *, audit=False):
     # The serial reference receives the intended CPU view. Read
     # back each tested view from the projection call, never from its request ID.
     def expected(i):
@@ -46,10 +46,30 @@ def reference_check(renderer, arm, indices, poses, mapping, rows, outputs):
         if frame != indices[i] or actual_id != i+1 or digest(ref.view) != key:
             raise ValueError(f"{arm} sample {i+1}: stale or unknown view/time, actual={actual_id}")
         rows[i].update(actual_id=actual_id, actual_view_sha256=key,
-                       rgb=metrics(rgb, ref.rgb, exact=True),
-                       depth=metrics(depth, ref.depth, exact=True))
+                       rgb=metrics(rgb, ref.rgb, exact=not audit),
+                       depth=metrics(depth, ref.depth, exact=not audit))
+        if audit:
+            rows[i]["v8_exact"] = exact_image(rgb, depth, ref)
+    if audit:
+        # Retain failures and timings for diagnosis. The standard summarizer
+        # still rejects mismatches. No additional work occurs during capture.
+        if arm != "G":
+            raise ValueError("Dual-reference audit requires G")
+        for i, ref in enumerate(renderer.pose_reference(arm, indices, expected, native_pixels=True)):
+            frame, rgb, depth, used = outputs[i]
+            if frame != ref.frame or not torch.equal(used, ref.view):
+                raise ValueError("Native reference used a different view or time")
+            rows[i]["native"] = dict(rgb=metrics(rgb, ref.rgb), depth=metrics(depth, ref.depth),
+                                     exact=exact_image(rgb, depth, ref))
+        if not all("native" in row for row in rows):
+            raise ValueError("Incomplete reference audit")
     if len(outputs) != len(indices) or any("actual_id" not in row for row in rows):
         raise ValueError("Incomplete pose sequence")
+
+
+def exact_image(rgb, depth, ref):
+    return all(torch.equal(a.contiguous().view(torch.int32), b.contiguous().view(torch.int32))
+               for a, b in ((rgb, ref.rgb), (depth, ref.depth)))
 
 
 def fixed_check(renderer, arm, poses, mapping):
@@ -101,7 +121,7 @@ class Display:
         self.cv.destroyWindow(self.name)
 
 
-def capture(renderer, arm, indices, poses, mapping, display, period_ns, check_only):
+def capture(renderer, arm, indices, poses, mapping, display, period_ns, check_only, *, audit=False):
     entries, outputs = [], []
     if display:
         display.reset()
@@ -129,7 +149,7 @@ def capture(renderer, arm, indices, poses, mapping, display, period_ns, check_on
         # Retain just the images and views for untimed checking after this arm.
         outputs.append((out.frame, out.rgb, out.depth, out.view))
     trace = renderer.trace
-    reference_check(renderer, arm, indices, poses, mapping, entries, outputs)
+    reference_check(renderer, arm, indices, poses, mapping, entries, outputs, audit=audit)
     return dict(samples=entries, trace=trace)
 
 
@@ -153,7 +173,7 @@ def main():
     loaded = arms if arms == "G" else "".join(dict.fromkeys("C"+arms))
     renderer = Renderer(a, loaded, g_profile=args.g_profile, g_precision=args.g_4d_precision)
     poses, mapping = trajectory(a.view_cpu, count, args.seed, args.shift)
-    indices = [i % 50 for i in range(count)]
+    indices = [i % sequence_length(a.meta) for i in range(count)]
     run = dict(schema=SCHEMA, kind="pose_check" if args.check_only else "pose",
                run_id=uuid.uuid4().hex, meta=a.meta, groups=arms, period_ms=args.period_ms,
                queue_depth=1, display=args.display, seed=args.seed, shift=args.shift,

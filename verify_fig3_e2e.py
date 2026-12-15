@@ -15,7 +15,7 @@ def independent_inputs(a, frame):
         x = extract_features(a.weights, a.base[0], t)
         return [x, *a.packed], a.native(x)
     if a.model == "ed3dgs":
-        args, fp32 = ed_operands(a.base, a.weights, a.temporal(t))
+        args, fp32 = ed_operands(a.base, a.weights, a.temporal(t), geometry=a.geometry)
     else:
         args, fp32 = d_operands(spatial_features(a.base[0]), a.weights, a.encode_time(t))
     return args, fp32()
@@ -24,7 +24,12 @@ def independent_inputs(a, frame):
 def native_pixels(a, outputs, view):
     # Rebuild the activated state separately from the renderer's finish method.
     p, s, r, alpha, sh = a.base[:5]
-    if a.model == "4dgs":
+    if a.geometry:
+        xyz, scales, rotations = outputs
+        if a.model == "4dgs":
+            xyz, scales, rotations = p+xyz, torch.exp(s+scales), F.normalize(r+rotations, dim=1)
+        state = xyz, scales, rotations, torch.sigmoid(alpha), sh
+    elif a.model == "4dgs":
         dp, ds, dr, da, dc = outputs
         state = (p+dp, torch.exp(s+ds), F.normalize(r+dr, dim=1), torch.sigmoid(alpha+da), sh+dc)
     elif a.model == "ed3dgs":
@@ -59,7 +64,8 @@ def verify(renderer, arms, indices):
         rows = []
         for i, got in enumerate(renderer.sequence(arm, indices)):
             frame = indices[i]
-            if got.frame != frame or not torch.equal(got.view, a.view):
+            view = a.views[frame] if a.geometry else a.view
+            if got.frame != frame or not torch.equal(got.view, view):
                 raise ValueError("Unexpected time or view matrix")
             args, fp32 = independent_inputs(a, frame)
             if arm == "A":
@@ -68,8 +74,8 @@ def verify(renderer, arms, indices):
                 same = renderer.solo(arm, args)
             if not (len(got.residuals) == len(same) == len(fp32)):
                 raise ValueError("Missing deformation outputs")
-            rgb, depth = native_pixels(a, same, a.view)
-            ref_rgb, ref_depth = native_pixels(a, fp32, a.view) if arm != "A" else (rgb, depth)
+            rgb, depth = native_pixels(a, same, view)
+            ref_rgb, ref_depth = native_pixels(a, fp32, view) if arm != "A" else (rgb, depth)
             rows.append(dict(frame=frame, rgb=metrics(got.rgb, rgb, close=True),
                              depth=metrics(got.depth, depth, close=True),
                              heads=[metrics(x, y, exact=True) for x, y in zip(got.residuals, same)],
@@ -85,9 +91,11 @@ def verify(renderer, arms, indices):
 @torch.no_grad()
 def main():
     cli = parser(__doc__)
-    cli.add_argument("--frames", type=int, default=50)
+    cli.add_argument("--frames", type=int)
     args = cli.parse_args()
-    if not 1 <= args.frames <= 300 or args.out.exists():
+    if args.frames is None:
+        args.frames = 20 if args.dataset == "dnerf" else 50
+    if not 1 <= args.frames <= (20 if args.dataset == "dnerf" else 300) or args.out.exists():
         cli.error("Use 1..300 frames and a new output path")
     arms = groups(args.model, args.groups)
     renderer = Renderer(Adapter(args), arms, g_profile=args.g_profile, g_precision=args.g_4d_precision)

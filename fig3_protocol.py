@@ -17,7 +17,11 @@ PARENT = dict(A=None, B="A", C="B", D="C", E="D", F="D", G="D")
 SCHEMA = "fig3.e2e.v1"
 
 
-def dynamic_config(model, profile, precision=None):
+def sequence_length(meta):
+    return 20 if meta.get("dataset") == "dnerf" else 50
+
+
+def dynamic_config(model, profile, precision=None, dnerf=False):
     """Guide §3. Keep the launch ABI and the exact choice together in each report."""
     if profile not in ("orin", "thor") or model not in MODELS:
         raise ValueError("Unknown G profile or model")
@@ -41,6 +45,10 @@ def dynamic_config(model, profile, precision=None):
             variant = f"d3dgs_coloc_v8_r4_b32_m64_d8c_c{2 if orin else 3}"
         launch.update(early_stop_mode=3 if model == "d3dgs" and orin else 0,
                       min_stop_tiles=0, verify_counts=False)
+    if dnerf:
+        if model not in ("4dgs", "ed3dgs") or precision == "fp16":
+            raise ValueError("Unsupported D-NeRF model or precision")
+        variant, solo = "dnerf_"+variant, "dnerf_"+solo
     return dict(profile=profile, variant=variant, solo=solo, raster=RASTER,
                 backbone_4d=precision, launch=launch)
 
@@ -59,6 +67,9 @@ def groups(model, requested=None, pose=False):
 def parser(description):
     cli = argparse.ArgumentParser(description=description)
     cli.add_argument("--model", choices=MODELS, default="4dgs")
+    cli.add_argument("--dataset", choices=("n3dv", "dnerf"), default="n3dv")
+    cli.add_argument("--scene", default="flame_steak")
+    cli.add_argument("--gaussians", type=int, help="Expected checkpoint size for other scenes")
     cli.add_argument("--checkpoint", type=Path, required=True)
     cli.add_argument("--camera", type=Path, required=True)
     cli.add_argument("--groups", help="Subset as one string, e.g. DEG")
@@ -105,7 +116,8 @@ def validate_trace(model, arm, indices, trace):
     raster = NATIVE if arm in "AB" else RASTER
     if arm == "G":
         config = trace.get("dynamic", {})
-        if config != dynamic_config(model, config.get("profile"), config.get("backbone_4d")):
+        dnerf = config.get("variant", "").startswith("dnerf_")
+        if config != dynamic_config(model, config.get("profile"), config.get("backbone_4d"), dnerf):
             raise ValueError("G kernel or launch parameters differ from the requested preset")
         deform = config["solo"]
     expected = []

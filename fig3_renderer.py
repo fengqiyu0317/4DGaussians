@@ -33,7 +33,7 @@ class Renderer:
                 g_profile = {(8, 7): "orin", (11, 0): "thor"}.get(sm)
                 if g_profile is None:
                     raise ValueError(f"Unknown device {sm}. Select --g-profile explicitly.")
-            self.g = dynamic_config(adapter.model, g_profile, g_precision)
+            self.g = dynamic_config(adapter.model, g_profile, g_precision, adapter.meta.get("dataset") == "dnerf")
         elif g_precision is not None or g_profile != "auto":
             raise ValueError("G settings require group G")
         uses_v8_pixels = any(k in "CDEFG" for k in arms)
@@ -71,7 +71,7 @@ class Renderer:
         ext = self.g_mlp if arm == "G" else self.mlp
         return ext.mlp_forward(x, 0) if self.a.model == "4dgs" else ext.forward(x)
 
-    def pose_reference(self, arm, indices, inject):
+    def pose_reference(self, arm, indices, inject, *, native_pixels=False):
         if arm != "G":
             yield from self.sequence("C", indices, inject)
             return
@@ -82,7 +82,11 @@ class Renderer:
             heads = tuple(self.solo("G", x))
             state = self.a.finish(heads)
             r, view = self.a.project(state, inject(i))
-            image = self.pixels.raster_forward(r, self.w, self.h)[0]
+            if native_pixels:
+                image, _ = self.a.gs.rasterize_to_pixels(
+                    *r[:4], self.w, self.h, 16, *r[4:6], backgrounds=r[6], packed=False)
+            else:
+                image = self.pixels.raster_forward(r, self.w, self.h)[0]
             yield Output(t, image[0, ..., :3].permute(2, 0, 1),
                          image[0, ..., 3].unsqueeze(0), view, heads, None)
 
@@ -164,7 +168,7 @@ class Renderer:
                 if arm != "E":
                     for tensor in x:
                         tensor.record_stream(main)
-            view = a.view if inject is None else inject(i)
+            view = (a.views[t] if a.meta.get("dataset") == "dnerf" else a.view) if inject is None else inject(i)
             r, used = a.project(state, view)
             hit(i, "project.sort")
             if pair and arm in "FG":
@@ -177,7 +181,7 @@ class Renderer:
                     # this stream touches it, including cursor reset and tails.
                     out = self.persistent.forward(r, x, self.w, self.h, **self.g["launch"])
                     hit(i, self.g["variant"])
-                n_heads = 3 if a.model == "d3dgs" else 5
+                n_heads = 3 if a.model == "d3dgs" or a.meta.get("dataset") == "dnerf" else 5
                 image, pending = out[0], tuple(out[3:3+n_heads])
             else:
                 image = raster(i, r)

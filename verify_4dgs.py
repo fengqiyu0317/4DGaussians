@@ -45,11 +45,11 @@ def pack(weights):
             first, bias, tail, last]
 
 
-def reference(x, weights):
+def reference(x, weights, *, geometry=False):
     def linear(h, key):
         return F.linear(h, weights[key+".weight"], weights[key+".bias"])
     trunk = linear(x, "feature_out.0").relu()
-    return tuple(linear(linear(trunk, k+".1").relu(), k+".3") for k in HEADS)
+    return tuple(linear(linear(trunk, k+".1").relu(), k+".3") for k in (HEADS[:3] if geometry else HEADS))
 
 
 @torch.no_grad()

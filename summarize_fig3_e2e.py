@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 import struct
 
-from fig3_protocol import MODELS, SCHEMA, groups, order, sha256, summarize, validate_trace, write
+from fig3_protocol import MODELS, sequence_length, SCHEMA, groups, order, sha256, summarize, validate_trace, write
 
 
 def require(ok, message):
@@ -20,6 +20,8 @@ def trace_check(meta, arm, indices, trace):
     expected = validate_trace(meta["model"], arm, indices, trace)
     if arm == "G":
         pipeline = meta.get("pipeline", {})
+        require(trace["dynamic"]["variant"].startswith("dnerf_") == (meta.get("dataset")=="dnerf"),
+                "G kernel does not match dataset")
         require(pipeline.get("dynamic_scheduler") is True and
                 trace["dynamic"] == pipeline.get("dynamic"), "Inconsistent G preset or precision")
     require(expected == trace["counts"], "Inconsistent frame, graph, pair or fallback counts")
@@ -41,7 +43,7 @@ def accuracy(report):
         trace_check(report["meta"], arm, indices, check["trace"])
         for row in frames:
             for data in (row, row["vs_fp32"]):
-                require(len(data["heads"]) == (3 if model == "d3dgs" else 5), "Wrong head count")
+                require(len(data["heads"]) == (3 if model == "d3dgs" or report["meta"].get("dataset") == "dnerf" else 5), "Wrong head count")
                 for metric in [data["rgb"], data["depth"], *data["heads"]]:
                     check_metrics(metric)
             require(all(m["max_abs"] == 0 for m in row["heads"]), "Residual mismatch")
@@ -55,7 +57,8 @@ def accuracy(report):
 def waterfall(report):
     arms = report["groups"]
     checks = accuracy(report)
-    require(all(c["outputs"] == 50 for c in checks.values()), "Incomplete verification")
+    length = sequence_length(report["meta"])
+    require(all(c["outputs"] == length for c in checks.values()), "Incomplete verification")
     require(len(report["rounds"]) == 6 and report["warmup"] > 0, "Missing warmup or trials")
     times = {k: [] for k in arms}
     for i, trials in enumerate(report["rounds"]):
@@ -63,8 +66,8 @@ def waterfall(report):
         for trial in trials:
             arm, ns = trial["arm"], trial["total_ns"]
             require(type(ns) is int and ns > 0, "Invalid sequence duration")
-            trace_check(report["meta"], arm, list(range(50)), trial["trace"])
-            times[arm].append(ns/50e6)
+            trace_check(report["meta"], arm, list(range(length)), trial["trace"])
+            times[arm].append(ns/(length*1e6))
     return dict(waterfall=[k for k in "ABCDF" if k in arms], dual_control="E" if "E" in arms else None,
                 dynamic_control="G" if "G" in arms else None,
                 checks=checks, ms_per_frame=times, results=summarize(times))
@@ -118,6 +121,7 @@ def pose(report, optical=None, anchors=None, same_clock=False):
         require(i+1 == view["id"] and digest == view["sha256"], "Invalid target pose")
         expected.append(digest)
     n = len(expected)
+    length = sequence_length(report["meta"])
     require(2 <= n <= 300 and len(set(expected)) == n, "Missing or repeated target matrices")
     require(set(report["groups"]) == set(report["trials"]), "Missing pose group")
     result, previous = {}, -1
@@ -126,13 +130,18 @@ def pose(report, optical=None, anchors=None, same_clock=False):
         fixed = trial["fixed"]
         require(fixed["views"] == [1, 2, 1] and fixed["max_rgb_gap"] > 1e-4, "Fixed-time check failed")
         trace_check(report["meta"], arm, [0]*3, fixed["trace"])
-        trace_check(report["meta"], arm, [i % 50 for i in range(n)], trial["trace"])
+        trace_check(report["meta"], arm, [i % length for i in range(n)], trial["trace"])
         require(len(trial["samples"]) == n, "Missing pose samples")
         ready, photons, times, aligned = [], [], [], []
         last_light = -1
         for i, row in enumerate(trial["samples"]):
-            require(row["expected_id"] == row["actual_id"] == i+1 and row["frame"] == i % 50 and
+            require(row["expected_id"] == row["actual_id"] == i+1 and row["frame"] == i % length and
                     row["actual_view_sha256"] == expected[i], "Incorrect pose or time index")
+            if report.get("dual_reference"):
+                require(row["v8_exact"] and row["native"]["exact"], "Pose reference mismatch")
+                for key in ("rgb", "depth"):
+                    check_metrics(row["native"][key])
+                    require(row["native"][key]["max_abs"] == 0, "Native pose mismatch")
             for key in ("rgb", "depth"):
                 check_metrics(row[key])
                 require(row[key]["max_abs"] == 0, "Output differs from same-time serial reference")

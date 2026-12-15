@@ -103,7 +103,15 @@ class TestDynamicDispatch(unittest.TestCase):
                 with self.subTest(model=model, profile=profile):
                     self.check_dispatch(model, sm, profile)
 
-    def check_dispatch(self, model, sm, profile):
+    def test_dnerf_dispatch(self):
+        for model in ("4dgs", "ed3dgs"):
+            self.check_dispatch(model, (8, 7), "orin", True)
+            self.check_dispatch(model, (11, 0), "thor", True)
+        for args in [("4dgs","orin","fp16"), ("d3dgs","thor",None)]:
+            with self.assertRaises(ValueError):
+                dynamic_config(*args, dnerf=True)
+
+    def check_dispatch(self, model, sm, profile, dnerf=False):
         main, worker = MagicMock(cuda_stream=11), MagicMock(cuda_stream=22)
         cuda = MagicMock()
         cuda.current_stream.return_value = main
@@ -130,16 +138,16 @@ class TestDynamicDispatch(unittest.TestCase):
         renderer.load_coloc_extension = MagicMock(side_effect=load)
         prefix = {"4dgs":"hexplane.graph", "ed3dgs":"temporal", "d3dgs":"encoding"}[model]
         features = [[MagicMock()] for _ in range(3)]
-        adapter = SimpleNamespace(model=model, meta={}, width=1352, height=1014,
+        adapter = SimpleNamespace(model=model, meta={"dataset":"dnerf" if dnerf else "n3dv"}, views=["a","b","c"], width=1352, height=1014,
             variant=MODELS[model][3], times=range(3), view="view",
             prefix=lambda t, slot, native: (prefix, features[t]),
             finish=lambda heads: heads[0], project=lambda state, view: (state, view))
         engine = renderer.Renderer(adapter, "G")
-        g = dynamic_config(model, profile)
+        g = dynamic_config(model, profile, dnerf=dnerf)
         self.assertEqual(engine.g, g)
         self.assertEqual(renderer.load_coloc_extension.call_count, int(model != "4dgs"))
         self.assertEqual(set(calls), {RASTER, g["variant"], g["solo"]})
-        n = 3 if model == "d3dgs" else 5
+        n = 3 if dnerf or model == "d3dgs" else 5
         solo = calls[g["solo"]]
         leaf = solo.mlp_forward if model == "4dgs" else solo.forward
         leaf.return_value = ["state0"]*n
@@ -147,6 +155,8 @@ class TestDynamicDispatch(unittest.TestCase):
         launch.side_effect = [[MagicMock(), None, None]+[f"state{i}"]*n+["timing", "debug"]
                               for i in (1, 2)]
         images = list(engine.sequence("G", [0,1,2]))
+        if dnerf:
+            self.assertEqual([out.view for out in images], ["a","b","c"])
         self.assertEqual([out.residuals for out in images], [(f"state{i}",)*n for i in range(3)])
         self.assertEqual(engine.trace["counts"]["dynamic_calls"], 2)
         self.assertEqual(leaf.call_count, 1)
