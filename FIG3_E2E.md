@@ -15,22 +15,24 @@ PyTorch with CUDA, plyfile, NumPy, Ninja, the local toolchain and gsplat 1.5.3.
 | D | v8 | v8 | Overlap next prefix with current projection and sorting. Submit raster then next deformation on one stream. |
 | E | v8 | v8 | Same preparation fork as D. Submit next deformation on its prefix stream and current pixels on the projection stream. |
 | F | v8 | v8 | Join the prefixes and run a single static fused kernel. |
+| G | v8 | v8 | Join both prefixes and use independent persistent tile queues in one fused kernel. |
 
-The waterfall follows A → B → C → D → F. E and F both compare to D.
+The original waterfall follows A → B → C → D → F. E, F and G each compare
+to D. The summary also reports E/G and F/G time ratios when available.
 D measures the combined change in frame ordering and preparation overlap.
 E allows concurrency. Use a CUDA timeline to measure actual overlap.
 
 | Model | Steps | Gaussians | Time | Supported groups | Pose groups |
 | --- | ---: | ---: | --- | --- | --- |
-| 4dgs | 14000 | 111525 | i / 300 | ABCDEF | CEF |
-| ed3dgs | 80000 | 158431 | i / 300 | ABCDE | CE |
-| d3dgs | 40000 | 1663300 | i / 299 | ABCDE | CE |
+| 4dgs | 14000 | 111525 | i / 300 | ABCDEFG | CEFG |
+| ed3dgs | 80000 | 158431 | i / 300 | ABCDEG | CEG |
+| d3dgs | 40000 | 1663300 | i / 299 | ABCDEG | CEG |
 
 The standalone renderer uses its own two-slot HexPlane CUDA Graph with live
 timestamps. It implements the prefix overlap pattern of full_mlp_overlap_graph
 without calling the sibling profile selector or the old v7 wrapper.
 Only HexPlane is captured. Each slot replay still performs the full query.
-The 4DGS leaf variants are `deform_v8_m32_fp32`, `raster_v8_r8_b64` and
+The 4DGS leaf variants for B–F are `deform_v8_m32_fp32`, `raster_v8_r8_b64` and
 `fused_v8_static_r8_b64_m32_fp32` with candidate-aware pairing. The
 `fp32` suffix describes the backbone. The v8 heads have packed FP16
 weights. All groups disable TF32. Compare B to A with the reported FP32
@@ -42,7 +44,37 @@ E-D3DGS uses the trained time offset, coarse/fine interpolation and
 spatial and 21 temporal features are encoded per frame, with padding before
 the skip vector. Both models use mixed arithmetic in B–E and the same v8
 raster as 4DGS. Both lack a static fusion kernel. Asking for F raises an
-error. No automatic fallback, persistent substitute or planner is used.
+error. G is an explicit additional group.
+
+## G presets
+
+The [integration guide, §3](.agents/docs/integration-and-usage-guide.md)
+lists the following persistent kernels. The default `--g-profile auto`
+selects Orin on SM 8.7 and Thor on SM 11.0. Use `--g-profile thor` or
+`--g-profile orin` to hold a preset constant across devices. Explicit
+selection is required for other architectures. The runner records the
+selected preset, standalone and fused variants and launch arguments in
+`meta.pipeline.dynamic`. A failed launch aborts the sequence.
+
+| G configuration | Thor | Orin |
+| --- | --- | --- |
+| 4DGS FP32 backbone (default) | `fused_v8_pers_r8_b32_m64_fp32_c4` | `fused_v8_pers_r8_b32_m64_fp32_c4` |
+| 4DGS `--g-4d-precision fp16` | `fused_v8_pers_r8_b64_m64_fp16_c4` | `fused_v8_pers_r8_b64_m64_fp16_c3` |
+| E-D3DGS | `ed3dgs_coloc_v8_r4_b32_m64_fp16_c6` | `ed3dgs_coloc_v8_r4_b32_m64_fp16_c5` |
+| Deformable 3DGS | `d3dgs_coloc_v8_r4_b32_m64_d8c_c3` | `d3dgs_coloc_v8_r4_b32_m64_d8c_c2` |
+
+All use `mode=2`, automatic blocks and profiling off. Only the Orin
+Deformable preset enables bidirectional early stop (`early_stop_mode=3`,
+`min_stop_tiles=0`). Tail work stays on the render stream. The second
+stream only prepares time-dependent inputs for G. The non-Blender model
+keeps its real 84-dimensional encoding padded to 96. The guide's Blender
+time network does not apply to this checkpoint.
+
+For 4DGS, G uses `deform_v8_m64_fp32` or `deform_v8_m64_fp16` on the
+first frame. The other two models use their B–E standalone deformation.
+All three finish with `raster_v8_r8_b64`. These kernel choices can also
+change tile and warp layouts. D/G and F/G measure the full configuration
+change, including any explicitly selected precision change.
 
 ## Prepare and verify
 
@@ -69,8 +101,9 @@ python3 bench_pose_latency.py "${common[@]}" --check-only --out "$RUN/pose-check
 ```
 
 These commands do no performance timing. Choose fresh output paths on each
-run. Use `--groups` for subsets, e.g. `--groups DEF` for a 4DGS scheduling
-check. Missing comparison groups produce null speedups. Each verification
+run. Use `--groups DEFG` for 4DGS scheduling, `--groups DEG` across all
+models, or `--groups G` alone. Pose checks accept `--groups CEG` for all
+models. G is included by default. Each verification
 recomputes serial inputs at the intended time. It compares all deformation
 heads (activated state for E-D3DGS) bitwise against independent serial calls
 at matching precision. It compares RGB and depth against gsplat pixels on the
@@ -81,8 +114,9 @@ against native FP32. Inspect these values for image quality separately.
 The recorded host dispatch log includes the real stream handles, group leaf
 names, frame/time indices, graph replays and cross-frame pairs. A failed
 kernel or a wrong path aborts the run. With 50 frames the first deformation
-and final raster are standalone in D/E/F, giving 49 pairs and 50 RGB+D
-outputs. F has exactly 49 static launches. No pose enters the next prefix.
+and final raster are standalone in D/E/F/G, giving 49 pairs and 50 RGB+D
+outputs. F has exactly 49 static launches and G has 49 persistent launches.
+No pose enters the next prefix.
 
 ## Explicit measurement commands
 
@@ -109,7 +143,10 @@ materialization and host dispatch logging. Static weight packing, JIT,
 validation, display and file I/O stay outside. Divide each interval by 50,
 then take the median of six intervals. FPS = 1000 / median ms. Saved ms =
 parent minus child and step speedup = parent / child. The CSV follows the
-throughput sheet column order. The last field is the path validation flag.
+throughput sheet column order. With seven groups, six rotations give six
+different starting groups. Extend the original template by one throughput
+row and one pose block for G before pasting the expanded CSVs. The last
+throughput field is the path validation flag.
 Review the separate errors before accepting a mixed-precision result.
 
 ## Pose and optical records
@@ -123,7 +160,9 @@ injection and notification use `time.perf_counter_ns`. This endpoint includes
 notification overhead. Queue depth limits pending renders, independently of
 display buffering. Per-group images and views are retained for post-run
 verification (about 6.6 GB for 300 RGB+D frames). Verify the actual view
-hash, RGB and depth against serial C at the same timestamp. A fixed-time
+hash, RGB and depth against serial C at the same timestamp for C/E/F.
+G uses a separate serial reference with G's standalone deformation and
+the same backbone precision, leaving C unchanged. A fixed-time
 two-view switch and return must produce distinguishable images, then recover
 the initial one. `--check-only` performs these checks without reporting latency.
 

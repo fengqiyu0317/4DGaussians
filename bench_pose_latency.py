@@ -33,12 +33,12 @@ def trajectory(base, count, seed, shift):
 
 
 def reference_check(renderer, arm, indices, poses, mapping, rows, outputs):
-    # Serial C receives the intended view from the original CPU sequence. Read
+    # The serial reference receives the intended CPU view. Read
     # back each tested view from the projection call, never from its request ID.
     def expected(i):
         return poses[i].cuda(non_blocking=True)
 
-    reference = renderer.sequence("C", indices, expected)
+    reference = renderer.pose_reference(arm, indices, expected)
     for i, ref in enumerate(reference):
         frame, rgb, depth, used = outputs[i]
         key = digest(used)
@@ -59,7 +59,7 @@ def fixed_check(renderer, arm, poses, mapping):
     which = [0, 1, 0]
     frames = list(renderer.sequence(arm, indices, lambda i: poses[which[i]].cuda()))
     trace = renderer.trace
-    serial = renderer.sequence("C", indices, lambda i: poses[which[i]].cuda())
+    serial = renderer.pose_reference(arm, indices, lambda i: poses[which[i]].cuda())
     for i, ref in enumerate(serial):
         out = frames[i]
         if mapping.get(digest(out.view)) != which[i]+1 or out.frame != 0:
@@ -150,7 +150,8 @@ def main():
         cli.error("Use 2..300 samples, positive period and shift, new output, display only for capture")
     arms = groups(args.model, args.groups, pose=True)
     a = Adapter(args)
-    renderer = Renderer(a, "".join(dict.fromkeys("C"+arms)))
+    loaded = arms if arms == "G" else "".join(dict.fromkeys("C"+arms))
+    renderer = Renderer(a, loaded, g_profile=args.g_profile, g_precision=args.g_4d_precision)
     poses, mapping = trajectory(a.view_cpu, count, args.seed, args.shift)
     indices = [i % 50 for i in range(count)]
     run = dict(schema=SCHEMA, kind="pose_check" if args.check_only else "pose",

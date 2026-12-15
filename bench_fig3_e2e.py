@@ -17,7 +17,7 @@ def main():
         cli.error("Use a positive warmup count and a new output path")
     arms = groups(args.model, args.groups)
     indices = list(range(50))
-    renderer = Renderer(Adapter(args), arms)
+    renderer = Renderer(Adapter(args), arms, g_profile=args.g_profile, g_precision=args.g_4d_precision)
     checks = verify(renderer, arms, indices)
     for _ in range(args.warmup):
         for arm in arms:

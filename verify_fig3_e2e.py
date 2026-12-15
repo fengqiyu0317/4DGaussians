@@ -65,8 +65,7 @@ def verify(renderer, arms, indices):
             if arm == "A":
                 same = fp32
             else:
-                same = (renderer.mlp.mlp_forward(args, 0) if a.model == "4dgs"
-                        else renderer.mlp.forward(args))
+                same = renderer.solo(arm, args)
             if not (len(got.residuals) == len(same) == len(fp32)):
                 raise ValueError("Missing deformation outputs")
             rgb, depth = native_pixels(a, same, a.view)
@@ -91,7 +90,7 @@ def main():
     if not 1 <= args.frames <= 300 or args.out.exists():
         cli.error("Use 1..300 frames and a new output path")
     arms = groups(args.model, args.groups)
-    renderer = Renderer(Adapter(args), arms)
+    renderer = Renderer(Adapter(args), arms, g_profile=args.g_profile, g_precision=args.g_4d_precision)
     checks = verify(renderer, arms, list(range(args.frames)))
     write(args.out, dict(schema=SCHEMA, kind="verification", meta=renderer.a.meta,
                          groups=arms, checks=checks))

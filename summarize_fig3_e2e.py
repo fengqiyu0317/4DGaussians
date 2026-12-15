@@ -16,8 +16,12 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def trace_check(model, arm, indices, trace):
-    expected = validate_trace(model, arm, indices, trace)
+def trace_check(meta, arm, indices, trace):
+    expected = validate_trace(meta["model"], arm, indices, trace)
+    if arm == "G":
+        pipeline = meta.get("pipeline", {})
+        require(pipeline.get("dynamic_scheduler") is True and
+                trace["dynamic"] == pipeline.get("dynamic"), "Inconsistent G preset or precision")
     require(expected == trace["counts"], "Inconsistent frame, graph, pair or fallback counts")
 
 
@@ -34,7 +38,7 @@ def accuracy(report):
         frames = check["frames"]
         indices = list(range(len(frames)))
         require([r["frame"] for r in frames] == indices, "Wrong frame order")
-        trace_check(model, arm, indices, check["trace"])
+        trace_check(report["meta"], arm, indices, check["trace"])
         for row in frames:
             for data in (row, row["vs_fp32"]):
                 require(len(data["heads"]) == (3 if model == "d3dgs" else 5), "Wrong head count")
@@ -49,7 +53,7 @@ def accuracy(report):
 
 
 def waterfall(report):
-    arms, model = report["groups"], report["meta"]["model"]
+    arms = report["groups"]
     checks = accuracy(report)
     require(all(c["outputs"] == 50 for c in checks.values()), "Incomplete verification")
     require(len(report["rounds"]) == 6 and report["warmup"] > 0, "Missing warmup or trials")
@@ -59,9 +63,10 @@ def waterfall(report):
         for trial in trials:
             arm, ns = trial["arm"], trial["total_ns"]
             require(type(ns) is int and ns > 0, "Invalid sequence duration")
-            trace_check(model, arm, list(range(50)), trial["trace"])
+            trace_check(report["meta"], arm, list(range(50)), trial["trace"])
             times[arm].append(ns/50e6)
     return dict(waterfall=[k for k in "ABCDF" if k in arms], dual_control="E" if "E" in arms else None,
+                dynamic_control="G" if "G" in arms else None,
                 checks=checks, ms_per_frame=times, results=summarize(times))
 
 
@@ -120,9 +125,8 @@ def pose(report, optical=None, anchors=None, same_clock=False):
         trial = report["trials"][arm]
         fixed = trial["fixed"]
         require(fixed["views"] == [1, 2, 1] and fixed["max_rgb_gap"] > 1e-4, "Fixed-time check failed")
-        model = report["meta"]["model"]
-        trace_check(model, arm, [0]*3, fixed["trace"])
-        trace_check(model, arm, [i % 50 for i in range(n)], trial["trace"])
+        trace_check(report["meta"], arm, [0]*3, fixed["trace"])
+        trace_check(report["meta"], arm, [i % 50 for i in range(n)], trial["trace"])
         require(len(trial["samples"]) == n, "Missing pose samples")
         ready, photons, times, aligned = [], [], [], []
         last_light = -1
@@ -131,7 +135,7 @@ def pose(report, optical=None, anchors=None, same_clock=False):
                     row["actual_view_sha256"] == expected[i], "Incorrect pose or time index")
             for key in ("rgb", "depth"):
                 check_metrics(row[key])
-                require(row[key]["max_abs"] == 0, "Output differs from same-time serial C")
+                require(row[key]["max_abs"] == 0, "Output differs from same-time serial reference")
             if not timed:
                 continue
             start, end = row["injected_ns"], row["ready_ns"]
@@ -184,9 +188,9 @@ def sheet_rows(report, summary):
     if report["kind"] == "throughput":
         yield ["group", "change", *[f"round_{i}" for i in range(1,7)], "median_ms",
                "range_ms", "max_rgb_vs_fp32", "fallbacks", "path_verified"]
-        names = dict(zip("ABCDEF", ("native", "v8 deform", "v8 raster", "prefix overlap",
-                                     "dual stream", "static fusion")))
-        for arm in "ABCDEF":
+        names = dict(zip("ABCDEFG", ("native", "v8 deform", "v8 raster", "prefix overlap",
+                                      "dual stream", "static fusion", "persistent fusion")))
+        for arm in names:
             if arm in report["groups"]:
                 values = summary["ms_per_frame"][arm]
                 yield [arm, names[arm], *values, summary["results"][arm]["ms"],
@@ -197,7 +201,7 @@ def sheet_rows(report, summary):
         yield ["group", "sample", "expected", "actual", "inject_ms", "ready_ms",
                "photon_ms", "to_ready_ms", "to_photon_ms", "mismatch"]
         t0 = min(r["aligned"][0]["injected_ns"] for r in summary["results"].values())
-        for arm in "CEF":
+        for arm in "CEFG":
             if arm not in report["groups"]:
                 continue
             for sample in summary["results"][arm]["aligned"]:

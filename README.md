@@ -7,7 +7,9 @@ Standalone CUDA kernel & microbenchmark repository for **Dynamic 3D Gaussian Spl
 For live checkpoints, 50-frame throughput, dual-stream comparisons, late pose
 injection and external optical events, see [Fig. 3 end-to-end](FIG3_E2E.md).
 The snapshot groups below have their own labels. In the end-to-end protocol
-E is dual-stream and F is static fusion.
+E is dual-stream, F is static fusion and G is persistent fusion across all
+three models. This branch also includes the real multi-model exporters
+listed as future work in the upstream integration guide.
 
 ## Layout
 
