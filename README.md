@@ -1,6 +1,8 @@
 # gsplat-ca-bench
 
-Standalone microbenchmark repository for fused `gsplat` rasterization and Deform MLP CUDA kernels extracted from `4DGaussians`.
+Standalone CUDA kernel & microbenchmark repository for **Dynamic 3D Gaussian Splatting** inference across **4DGaussians**, **E-D3DGS**, and **Deformable-3D-Gaussians (`D8/W256`)**, covering optimized standalone Rasterization, fused Deform MLPs, and same-SM heterogeneous **Deform + Raster Colocation**.
+
+> **Quick Start & Integration**: For external end-to-end frame rendering integration, variant naming/parameter decoding, precision semantics, and curated high-performing kernel recommendations, start with [.agents/docs/integration-and-usage-guide.md](.agents/docs/integration-and-usage-guide.md) (full documentation index: [.agents/index.md](.agents/index.md)).
 
 For live checkpoints, 50-frame throughput, dual-stream comparisons, late pose
 injection and external optical events, see [Fig. 3 end-to-end](FIG3_E2E.md).
@@ -9,25 +11,29 @@ E is dual-stream and F is static fusion.
 
 ## Layout
 
-### Legacy `tensor_v7_ca` Baseline
-- `csrc/mixed_tensor_v7_ca.cu`: Fused `gsplat` rasterization + `device-v7` Tensor Core Deform MLP kernel, plus standalone `raster_forward` and `mlp_forward` kernels.
-- `csrc/bindings_tensor_v7_ca.cpp`: PyBind11 entry points (`forward`, `raster_forward`, `mlp_forward`, `resources`, `standalone_resources`).
-- `csrc/include/deform_mlp_device.cuh`: Legacy device-side WMMA Deform MLP implementation.
+### Core Contracts & Shared Infrastructure
+- `csrc/include/fusion_contract.cuh`: Static named-barrier synchronization contract (`kRasterBarId`, `kDeformBarId`, `NamedBarrierSync`, `subgroup_popc`, `bar == 3`).
+- `csrc/include/coloc_persistent_shell.cuh`: Shared 3-slot race-free adaptive early-stop protocol (`ctrl[0..2]`), subgroup-uniform cursor claim helpers, and high-water-mark `PerDeviceColocWorkspace` with `cudaStreamIsCapturing` guards.
+- `csrc/include/raster_b32_device.cuh`: Shared compact small-batch (`BatchSize=32/64`) rasterizer with warp-level conservative ellipse culling (`__ballot_sync`) and `8R`/`4R` warp templates.
 
-### Fusion-Ready `v8` Kernels
-- `csrc/include/fusion_contract.cuh`: Static named-barrier synchronization contract (`kRasterBarId`, `kDeformBarId`, `NamedBarrierSync`, `subgroup_popc`).
-- `csrc/include/deform_mlp_v8_device.cuh`: Activation-stationary large-row-block (`M=16/32/64`) Deform MLP with register-level weight reuse, multi-precision backbone (`FP32`/`FP16`/`BF16`), direct register tail epilogue, and cooperative 8-warp (`kRowSplit`/`kColSplit`) modes.
-- `csrc/include/raster_b32_device.cuh`: Compact small-batch (`BatchSize=32/64`) rasterizer with warp-level conservative ellipse culling (`__ballot_sync`) and `8R`/`4R` warp templates.
-- `csrc/fused_v8_kernels.cu`: Standalone and fused v8 kernel shells supporting static pairing, persistent dual-atomic-cursor scheduling, in-envelope isolation modes (`mode=0..5`), and `clock64()` overlap profiling.
-- `csrc/bindings_v8.cpp`: PyBind11 entry points for v8 standalone and fused variants.
+### Model Kernels (`4DGaussians` / `E-D3DGS` / `D3DGS`)
+- **4DGaussians (`v8` + legacy `v7`)**:
+  - `csrc/include/deform_mlp_v8_device.cuh`, `csrc/fused_v8_kernels.cu`, `csrc/bindings_v8.cpp`: Activation-stationary `M=16/32/64` Deform MLP (`FP32`/`FP16`/`BF16` backbone, 64-bit coalesced loads, `4D`/`8D` modes) + standalone & Static/Persistent Colocation shells.
+  - `csrc/include/deform_mlp_device.cuh`, `csrc/mixed_tensor_v7_ca.cu`, `csrc/bindings_tensor_v7_ca.cpp`: Read-only legacy `tensor_v7_ca` baseline.
+- **E-D3DGS & Deformable-3D-Gaussians (Solo Deform + Multi-Model Colocation)**:
+  - `csrc/include/deform_ed3dgs_device.cuh`, `csrc/include/deform_d3dgs_device.cuh`, `csrc/deform_models_kernels.cu`, `csrc/bindings_deform_models.cpp`: Standalone fused Deform variants (`ed3dgs_fused_v8_dual_*`, `d3dgs_prefix_solo`, `d3dgs_fused_v8_*`, etc.).
+  - `csrc/ed3dgs_coloc_v8_kernels.cu`, `csrc/bindings_ed3dgs_coloc.cpp`: E-D3DGS `v8_dual` + Raster `v8` Persistent Colocation kernels.
+  - `csrc/d3dgs_coloc_v8_kernels.cu`, `csrc/bindings_d3dgs_coloc.cpp`: D3DGS `v8` (`4R+8D` col-split) + Raster `v8` Persistent Colocation kernels.
 
-### Python Harness & Docs
-- `loader.py`: Lazy JIT loader declaring legacy `tensor_v7_ca` and `v8` Deform/Raster/Fused variants.
-- `dump_inputs.py`: Captures real `raster` + `mlp` input snapshots from the sibling `4DGaussians` repository.
-- `bench.py`: Benchmarks fused vs standalone kernels on a captured `.pt` snapshot with numerical verification against optional reference variants.
-- `env.sh`: Orin / Thor CUDA and Python setup with checkout-local caches.
+### Python Loader, Harness & Docs
+- `loader.py`: Lazy JIT compiler exposing `load_extension()` (4DGS & shared Raster Solo), `load_deform_model_extension()` (E-D3DGS / D3DGS Solo Deform), and `load_coloc_extension()` (E-D3DGS / D3DGS Colocation).
+- `dump_inputs.py` / `synthetic_deform_inputs.py`: Real 4DGS `.pt` snapshot capture and deterministic multi-model Deform input/reference builders aligned to real Gaussian count `N`.
+- `bench.py` / `bench_deform_models.py` / `bench_coloc_multi_model.py`: Verification, Eager/CUDA Graph latency, `clock64()` overlap, and single-launch NVTX `ncu` harnesses.
 - `bench_fig3.py` and `summarize_fig3.py`: matched 4DGS CUDA Graph comparisons and CSV export.
-- `.agents/index.md`: Index of architecture docs, attribution and optimization reports, specs, and task records.
+- `dump_real_pairs.py` and `bench_real_pairs.py`: real E-D3DGS and Deformable 3DGS checkpoint snapshots and operator comparisons.
+- `bench_fig3_e2e.py`, `verify_fig3_e2e.py`, `bench_pose_latency.py` and `summarize_fig3_e2e.py`: live rendering, verification, pose latency and offline summaries.
+- `env.sh`: Orin (CUDA 12.6 / `sm_87`) and Thor (CUDA 13.0 / `sm_110`) setup with checkout-local caches.
+- `.agents/index.md`: Index of all formal architecture docs, usage/integration guide, specs, and task records.
 
 ## Fig. 3 on Orin and Thor
 
@@ -138,27 +144,20 @@ equivalence, and reports FP32 errors separately per head.
 cd /data/zh/dynamic-3dgs-acceleration/gsplat-ca-bench
 source env.sh
 
-# 1. Capture real input snapshots:
-CUDA_VISIBLE_DEVICES=0 python dump_inputs.py \
-  --model /data/gsplat-wide-thor-20261103/assets/4DGaussians-flame-steak/outputs/n3dv_flame_steak \
-  --source /data/gsplat-wide-thor-20261103/assets/datasets/n3dv/flame_steak_4dgs_min \
-  --iteration 14000 \
-  --indices 0 12 24 36 48 \
-  --output inputs/flame_steak_cam00_5f.pt
-
-# 2. Benchmark legacy baseline:
-CUDA_VISIBLE_DEVICES=0 python bench.py \
-  --input inputs/flame_steak_cam00_5f.pt \
-  --variant tensor_v7_ca_wide
-
-# 3. Benchmark v8 persistent fused kernels (FP16 / FP32 lossless):
+# 1. Benchmark 4DGaussians v8 Colocation (FP16 / FP32 lossless):
 CUDA_VISIBLE_DEVICES=0 python bench.py \
   --input inputs/flame_steak_cam00_5f.pt \
   --variant fused_v8_pers_r8_b64_m64_fp16_c4 \
   --ref-variant tensor_v7_ca_wide
 
-CUDA_VISIBLE_DEVICES=0 python bench.py \
+# 2. Verify & benchmark E-D3DGS / D3DGS Colocation (5-frame CUDA Graph):
+CUDA_VISIBLE_DEVICES=0 python bench_coloc_multi_model.py \
   --input inputs/flame_steak_cam00_5f.pt \
-  --variant fused_v8_pers_r8_b32_m64_fp32_c4 \
-  --ref-variant tensor_v7_ca_wide
+  --variant ed3dgs_coloc_v8_r4_b32_m64_fp16_c6 \
+  --verify --bench --profile-overlap --early-stop-configs 0:0,3:0
+
+CUDA_VISIBLE_DEVICES=0 python bench_coloc_multi_model.py \
+  --input inputs/flame_steak_cam00_5f.pt \
+  --variant d3dgs_coloc_v8_r4_b32_m64_d8c_c3 \
+  --verify --bench --profile-overlap --early-stop-configs 0:0,3:0
 ```
