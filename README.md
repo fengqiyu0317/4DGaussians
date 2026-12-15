@@ -113,7 +113,10 @@ python3 bench_real_pairs.py --input .cache/ed --json-out .cache/ed.json
 python3 bench_real_pairs.py --input .cache/d --json-out .cache/d.json
 ```
 
-The runner checks file and packed operand hashes. Arm A pairs v7 raster with
+The runner checks file and packed operand hashes. Copy E-D3DGS's small
+`frame_bias.pt` too. Its time projection can have different FP32 rounding on
+different GPUs. The runner records this difference and checks the frozen bias
+as part of the complete operand digest. Arm A pairs v7 raster with
 the prepared PyTorch FP32 deformation reference. B pairs v7 raster with the
 model-specific v8 mixed-precision deformation. C, D and F use both v8 operators
 in serial, fork/join dual-stream and persistent fused mode, respectively.

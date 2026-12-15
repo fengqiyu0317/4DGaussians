@@ -148,6 +148,7 @@ def export(args):
     shared = args.out / "common.pt"
     torch.save(dict(base=[x.cpu() for x in (base if ed else [xyz])], weights=weights), shared)
     meta.update(common_sha256=sha(shared), frames=[])
+    frame_biases = {}
     for idx in args.indices:
         t, t1 = camera["times"][idx:idx+2]
         denom = 300 if ed else 299
@@ -164,6 +165,8 @@ def export(args):
         if ed:
             time_features = torch.stack(captured)
             operands, ref = ed_operands(base, state, time_features)
+            # The GEMV reduction order can differ between GPU architectures.
+            frame_biases[idx] = operands[8].cpu()
         else:
             time_features = net.embed_time_fn(xyz.new_tensor([[t1]]))
             operands, ref = d_operands(spatial, state, time_features)
@@ -179,6 +182,8 @@ def export(args):
         meta["frames"].append(entry)
         print(json.dumps(entry), flush=True)
         del raster, operands, actual, source_outputs, ref
+    if ed:
+        torch.save(frame_biases, args.out / "frame_bias.pt")
     (args.out / "manifest.json").write_text(json.dumps(meta, indent=2) + "\n")
 
 

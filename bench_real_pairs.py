@@ -54,7 +54,7 @@ def errors(candidate, source, names):
     return metrics
 
 
-def run_frame(snapshot, meta, entry, base, weights, spatial, extensions, args):
+def run_frame(snapshot, meta, entry, base, weights, spatial, extensions, args, frame_biases):
     legacy, ext = extensions
     ed = meta["model"] == "ed3dgs"
     names = ("rgbd", *(E_HEADS if ed else D_HEADS))
@@ -70,6 +70,12 @@ def run_frame(snapshot, meta, entry, base, weights, spatial, extensions, args):
     r = [x.cuda() for x in rs]
     time = frame["time_features"].cuda()
     d, reference = ed_operands(base, weights, time) if ed else d_operands(spatial, weights, time)
+    bias_diff = None
+    if ed and frame_biases is not None:
+        frozen = frame_biases[entry["index"]].cuda()
+        bias_diff = (d[8] - frozen).abs().max().item()
+        d[8] = frozen
+    # The complete digest covers the frozen bias along with all other operands.
     digest = tensor_hash(d)
     if digest != entry["deform_sha256"]:
         raise ValueError(f"Packed deformation hash mismatch at {entry['index']}: {digest}")
@@ -130,7 +136,8 @@ def run_frame(snapshot, meta, entry, base, weights, spatial, extensions, args):
         samples = measure(graphs, args.warmup, args.iters)
         after = verify()
     origin.synchronize()
-    result = dict(entry, width=w, height=h, counts=counts, v8_vs_fp32=metrics)
+    result = dict(entry, width=w, height=h, counts=counts, v8_vs_fp32=metrics,
+                  local_bias_max_abs=bias_diff, verified_deform_sha256=digest)
     result["arms"] = {k: dict(samples_ms=s, median_ms=statistics.median(s),
                               before_exact=before[k], after_exact=after[k])
                       for k, s in samples.items()}
@@ -172,9 +179,15 @@ def main():
         raise ValueError("Unexpected Gaussian count")
     weights = {k: v.cuda() for k, v in common["weights"].items()}
     spatial = spatial_features(base[0]) if model == "d3dgs" else None
+    frame_biases = None
+    bias_path = args.input / "frame_bias.pt"
+    if model == "ed3dgs" and bias_path.is_file():
+        frame_biases = torch.load(bias_path, map_location="cpu", weights_only=True)
+        report["bias_sha256"] = hashlib.sha256(bias_path.read_bytes()).hexdigest()
     for entry in frames:
         print("Checking", model, entry["index"], flush=True)
-        row = run_frame(args.input, meta, entry, base, weights, spatial, extensions, args)
+        row = run_frame(args.input, meta, entry, base, weights, spatial, extensions, args,
+                        frame_biases)
         report["frames"].append(row)
         print(entry["index"], {k: v["median_ms"] for k, v in row["arms"].items()},
               {k: v["max_abs"] for k, v in row["v8_vs_fp32"].items()}, flush=True)
