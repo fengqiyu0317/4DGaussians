@@ -95,7 +95,18 @@ __device__ __forceinline__ bool conservative_ellipse_box_hit(
 
     const float sigma_min = fminf(sig1, sig2);
     const float tau = __logf(255.f * opacity) * 1.001f + 1e-3f;
-    return !(sigma_min > tau);
+    // For long, thin projected ellipses, positive diagonal terms of order
+    // 1e5 can cancel the cross term down to a value near tau. A margin
+    // proportional only to tau can then cull a pixel accepted by the FP32
+    // blend. Bound the scale over the box before cancellation. Positive
+    // definiteness gives 2*abs(b*dx*dy) <= a*dx*dx + c*dy*dy.
+    const float xmax = fmaxf(fabsf(lx), fabsf(rx));
+    const float ymax = fmaxf(fabsf(ly), fabsf(ry));
+    const float scale = a * xmax * xmax + c * ymax * ymax;
+    // Allow roundoff in both the edge minimum and the per-pixel evaluation.
+    // The actual per-pixel test and the 1/255 threshold remain unchanged.
+    const float margin = 0x1p-19f * scale;  // 16 FP32 epsilons
+    return !(sigma_min > tau + margin);
 }
 
 // Attribute-split cooperative load of up to BatchSize Gaussians into shared memory.
