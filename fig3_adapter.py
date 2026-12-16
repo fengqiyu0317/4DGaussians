@@ -114,8 +114,8 @@ class Adapter:
         prefix, iteration, n, self.variant = MODELS[self.model]
         self.geometry = args.dataset == "dnerf"
         if self.geometry:
-            if self.model == "d3dgs" or args.groups != "G":
-                raise ValueError("D-NeRF supports --groups G for 4DGS and E-D3DGS")
+            if self.model == "d3dgs" or (self.model == "4dgs" and args.groups != "G"):
+                raise ValueError("D-NeRF supports E-D3DGS and group G for 4DGS")
             iteration = 20000 if self.model == "4dgs" else 30000
         if self.geometry or args.scene != "flame_steak":
             if not args.gaussians or args.gaussians < 1:

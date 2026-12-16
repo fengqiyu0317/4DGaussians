@@ -7,14 +7,15 @@ Standalone CUDA kernel & microbenchmark repository for **Dynamic 3D Gaussian Spl
 For live checkpoints, 50-frame throughput, dual-stream comparisons, late pose
 injection and external optical events, see [Fig. 3 end-to-end](FIG3_E2E.md).
 The snapshot groups below have their own labels. In the end-to-end protocol
-E is dual-stream, F is static fusion and G is persistent fusion across all
-three models. This branch also includes the real multi-model exporters
+E is dual-stream, F is static fusion for 4DGS and E-D3DGS, and G is
+persistent fusion for all three models. This branch also includes the real multi-model exporters
 listed as future work in the upstream integration guide.
 
 ## Layout
 
 ### Core Contracts & Shared Infrastructure
 - `csrc/include/fusion_contract.cuh`: Static named-barrier synchronization contract (`kRasterBarId`, `kDeformBarId`, `NamedBarrierSync`, `subgroup_popc`, `bar == 3`).
+- `csrc/include/static_pairing.cuh` provides candidate-aware tile pairing for 4DGS and E-D3DGS.
 - `csrc/include/coloc_persistent_shell.cuh`: Shared 3-slot race-free adaptive early-stop protocol (`ctrl[0..2]`), subgroup-uniform cursor claim helpers, and high-water-mark `PerDeviceColocWorkspace` with `cudaStreamIsCapturing` guards.
 - `csrc/include/raster_b32_device.cuh`: Shared compact small-batch (`BatchSize=32/64`) rasterizer with warp-level conservative ellipse culling (`__ballot_sync`) and `8R`/`4R` warp templates.
 
@@ -24,7 +25,7 @@ listed as future work in the upstream integration guide.
   - `csrc/include/deform_mlp_device.cuh`, `csrc/mixed_tensor_v7_ca.cu`, `csrc/bindings_tensor_v7_ca.cpp`: Read-only legacy `tensor_v7_ca` baseline.
 - **E-D3DGS & Deformable-3D-Gaussians (Solo Deform + Multi-Model Colocation)**:
   - `csrc/include/deform_ed3dgs_device.cuh`, `csrc/include/deform_d3dgs_device.cuh`, `csrc/deform_models_kernels.cu`, `csrc/bindings_deform_models.cpp`: Standalone fused Deform variants (`ed3dgs_fused_v8_dual_*`, `d3dgs_prefix_solo`, `d3dgs_fused_v8_*`, etc.).
-  - `csrc/ed3dgs_coloc_v8_kernels.cu`, `csrc/bindings_ed3dgs_coloc.cpp`: E-D3DGS `v8_dual` + Raster `v8` Persistent Colocation kernels.
+  - `csrc/ed3dgs_coloc_v8_kernels.cu`, `csrc/bindings_ed3dgs_coloc.cpp` implement E-D3DGS `v8_dual` + Raster `v8` static and persistent fusion.
   - `csrc/d3dgs_coloc_v8_kernels.cu`, `csrc/bindings_d3dgs_coloc.cpp`: D3DGS `v8` (`4R+8D` col-split) + Raster `v8` Persistent Colocation kernels.
 
 ### Python Loader, Harness & Docs
@@ -133,7 +134,7 @@ as part of the complete operand digest. Arm A pairs v7 raster with
 the prepared PyTorch FP32 deformation reference. B pairs v7 raster with the
 model-specific v8 mixed-precision deformation. C, D and F use both v8 operators
 in serial, fork/join dual-stream and persistent fused mode, respectively.
-These extensions have no static fused arm E. Compare D and F to C to isolate
+This operator runner omits static arm E. Compare D and F to C to isolate
 scheduling. A to B includes precision and implementation changes. Input
 preparation, projection, sorting, graph capture and verification stay outside
 the event interval. Each measured graph produces RGB+D and all deformation

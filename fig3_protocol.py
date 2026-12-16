@@ -53,9 +53,26 @@ def dynamic_config(model, profile, precision=None, dnerf=False):
                 backbone_4d=precision, launch=launch)
 
 
+def ed3dgs_static_config(profile, dnerf=False, *, verify_tiles=False):
+    """One F schedule with the same device-specific launch bounds as E-D3DGS G."""
+    if profile not in ("orin", "thor"):
+        raise ValueError("Unknown E-D3DGS F profile")
+    prefix = "dnerf_" if dnerf else ""
+    variant = f"ed3dgs_coloc_v8_static_r4_b32_m64_fp16_c{5 if profile == 'orin' else 6}"
+    return dict(profile=profile, variant=prefix+variant, solo=prefix+MODELS["ed3dgs"][3],
+                raster=RASTER, candidate_aware=True,
+                launch=dict(blocks=0, mode=2, early_stop_mode=0, min_stop_tiles=0,
+                            profile=False, verify_counts=verify_tiles))
+
+
+def static_tile_counts(meta):
+    raster = ((meta["width"]+15)//16) * ((meta["height"]+15)//16)
+    return [raster, (meta["gaussians"]+63)//64]
+
+
 def groups(model, requested=None, pose=False):
     supported = "CEFG" if pose else "ABCDEFG"
-    if model != "4dgs":
+    if model not in ("4dgs", "ed3dgs"):
         supported = supported.replace("F", "")
     if requested is None:
         return supported
@@ -74,7 +91,7 @@ def parser(description):
     cli.add_argument("--camera", type=Path, required=True)
     cli.add_argument("--groups", help="Subset as one string, e.g. DEG")
     cli.add_argument("--g-profile", choices=("auto", "thor", "orin"), default="auto",
-                     help="Persistent kernel preset, auto selects by device capability")
+                     help="Device preset for G and E-D3DGS F, auto selects by device capability")
     cli.add_argument("--g-4d-precision", choices=("fp32", "fp16"),
                      help="G only, 4DGS backbone precision (default fp32)")
     cli.add_argument("--out", type=Path, required=True)
@@ -103,7 +120,7 @@ def order(arms, round_index):
     return arms[i:] + arms[:i]
 
 
-def validate_trace(model, arm, indices, trace):
+def validate_trace(model, arm, indices, trace, *, verify_tiles=False):
     """Compare the dispatch log, including edge calls, with the prescribed DAG."""
     groups(model, arm)
     if len(arm) != 1 or not indices or trace["fallbacks"]:
@@ -114,6 +131,19 @@ def validate_trace(model, arm, indices, trace):
     prefix = {"4dgs": "hexplane.graph", "ed3dgs": "temporal", "d3dgs": "encoding"}[model]
     deform = "torch.fp32" if arm == "A" else MODELS[model][3]
     raster = NATIVE if arm in "AB" else RASTER
+    static = STATIC
+    if arm == "F" and model == "ed3dgs":
+        config = trace.get("static", {})
+        dnerf = config.get("variant", "").startswith("dnerf_")
+        if config != ed3dgs_static_config(config.get("profile"), dnerf, verify_tiles=verify_tiles):
+            raise ValueError("E-D3DGS F kernel or launch arguments differ from the static preset")
+        static, deform = config["variant"], config["solo"]
+        if verify_tiles and len(trace.get("tile_visits", [])) != len(indices)-1:
+            raise ValueError("Missing static tile coverage")
+        if not verify_tiles and "tile_visits" in trace:
+            raise ValueError("Unexpected tile verification during a regular launch")
+    elif model == "ed3dgs" and arm in "BCDE" and trace.get("geometry"):
+        deform = "dnerf_" + deform
     if arm == "G":
         config = trace.get("dynamic", {})
         dnerf = config.get("variant", "").startswith("dnerf_")
@@ -135,7 +165,7 @@ def validate_trace(model, arm, indices, trace):
                 expected.append([i+1, nt, deform, worker])
         expected.append([i, t, "project.sort", main])
         if later and arm in "FG":
-            expected.append([i, t, STATIC if arm == "F" else config["variant"], main])
+            expected.append([i, t, static if arm == "F" else config["variant"], main])
         else:
             expected.append([i, t, raster, main])
             if later and arm == "D":
@@ -146,7 +176,7 @@ def validate_trace(model, arm, indices, trace):
         raise ValueError(f"{arm}: invalid dispatch, streams, pairing or output order")
     counts = dict(outputs=len(indices), pairs=len(pairs), fallbacks=0,
                   graph_replays=sum(op[2] == "hexplane.graph" for op in expected),
-                  static_calls=sum(op[2] == STATIC for op in expected))
+                  static_calls=sum(op[2] == static for op in expected))
     if arm == "G":
         counts["dynamic_calls"] = sum(op[2] == config["variant"] for op in trace["ops"])
     return counts
