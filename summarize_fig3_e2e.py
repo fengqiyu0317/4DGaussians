@@ -8,7 +8,8 @@ import math
 from pathlib import Path
 import struct
 
-from fig3_protocol import MODELS, sequence_length, SCHEMA, groups, order, sha256, summarize, validate_trace, write
+from fig3_protocol import (MODELS, sequence_length, SCHEMA, ed3dgs_static_config, groups, order,
+                           sha256, static_tile_counts, summarize, validate_trace, write)
 
 
 def require(ok, message):
@@ -16,8 +17,21 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def trace_check(meta, arm, indices, trace):
-    expected = validate_trace(meta["model"], arm, indices, trace)
+def trace_check(meta, arm, indices, trace, *, verification=False):
+    ed_static = arm == "F" and meta["model"] == "ed3dgs"
+    expected = validate_trace(meta["model"], arm, indices, trace,
+                              verify_tiles=ed_static and verification)
+    if ed_static:
+        pipeline = meta["pipeline"]
+        profile = trace["static"]["profile"]
+        preset = ed3dgs_static_config(profile, meta["dataset"] == "dnerf")
+        require(pipeline.get("static") == preset and pipeline.get("candidate_aware") is True and
+                pipeline["fusion_by_arm"]["F"] == preset["variant"], "Inconsistent static preset")
+        if pipeline.get("dynamic"):
+            require(profile == pipeline["dynamic"]["profile"], "F and G device presets differ")
+        if verification:
+            require(trace.get("tile_visits") == [static_tile_counts(meta)] * (len(indices)-1),
+                    "Incorrect static tile coverage")
     if arm == "G":
         pipeline = meta.get("pipeline", {})
         require(trace["dynamic"]["variant"].startswith("dnerf_") == (meta.get("dataset")=="dnerf"),
@@ -40,7 +54,7 @@ def accuracy(report):
         frames = check["frames"]
         indices = list(range(len(frames)))
         require([r["frame"] for r in frames] == indices, "Wrong frame order")
-        trace_check(report["meta"], arm, indices, check["trace"])
+        trace_check(report["meta"], arm, indices, check["trace"], verification=True)
         for row in frames:
             for data in (row, row["vs_fp32"]):
                 require(len(data["heads"]) == (3 if model == "d3dgs" or report["meta"].get("dataset") == "dnerf" else 5), "Wrong head count")

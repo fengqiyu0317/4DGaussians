@@ -7,13 +7,16 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 import hashlib
+import shutil
 import struct
+import subprocess
 import unittest
 
 import loader
-from fig3_protocol import (MODELS, NATIVE, RASTER, SCHEMA, STATIC, dynamic_config, groups, order,
+from fig3_protocol import (MODELS, NATIVE, RASTER, SCHEMA, STATIC, dynamic_config,
+                           ed3dgs_static_config, groups, order, static_tile_counts,
                            summarize, validate_trace)
-from summarize_fig3_e2e import analyze, distribution, sheet_rows
+from summarize_fig3_e2e import analyze, distribution, sheet_rows, trace_check
 
 
 def trace(arm, indices):
@@ -71,7 +74,38 @@ def pose_fixture():
                 trials={"C":trial})
 
 
-class TestDynamicDispatch(unittest.TestCase):
+class TestDispatch(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("c++"), "Host C++ compiler unavailable")
+    def test_static_tile_assignment(self):
+        root = Path(__file__).resolve().parent
+        with TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "pairing"
+            subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I",
+                            root/"csrc/include", root/"tests/static_pairing.cpp", "-o", exe],
+                           check=True)
+            subprocess.run([exe], check=True, timeout=10)
+
+    def test_static_build_flags(self):
+        jit = MagicMock()
+        with patch.dict("sys.modules", {"torch.utils.cpp_extension": jit}), \
+                patch.object(loader, "_COLOC_CACHE", {}):
+            for profile, bounds in (("orin", 5), ("thor", 6)):
+                for geometry in (False, True):
+                    f = ed3dgs_static_config(profile, geometry)
+                    g = dynamic_config("ed3dgs", profile, dnerf=geometry)
+                    self.assertEqual(f["solo"], g["solo"])
+                    self.assertNotEqual(f["variant"], g["variant"])
+                    for config in (f, g):
+                        loader.load_coloc_extension(config["variant"])
+                        flags = jit.load.call_args.kwargs["extra_cuda_cflags"]
+                        self.assertEqual("-DGSPLAT_ED3DGS_STATIC" in flags, config is f)
+                        self.assertEqual("-DGSPLAT_DNERF_GEOMETRY" in flags, geometry)
+                        for k, v in dict(RASTER_WARPS=4, RASTER_BATCH_SIZE=32,
+                                         DEFORM_TILE_ROWS=64, DEFORM_WARPS=4,
+                                         BACKBONE_PREC=1, MIN_BLOCKS=bounds).items():
+                            self.assertIn(f"-DGSPLAT_COLOC_{k}={v}", flags)
+            self.assertEqual(jit.load.call_count, 8)
+
     def test_guide_variants(self):
         for profile, orin in (("orin", True), ("thor", False)):
             for precision in ("fp32", "fp16"):
@@ -111,7 +145,12 @@ class TestDynamicDispatch(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dynamic_config(*args, dnerf=True)
 
-    def check_dispatch(self, model, sm, profile, dnerf=False):
+    def test_ed3dgs_static_dispatch(self):
+        for sm, profile in (((8, 7), "orin"), ((11, 0), "thor")):
+            for dnerf in (False, True):
+                self.check_dispatch("ed3dgs", sm, profile, dnerf, arm="F")
+
+    def check_dispatch(self, model, sm, profile, dnerf=False, arm="G"):
         main, worker = MagicMock(cuda_stream=11), MagicMock(cuda_stream=22)
         cuda = MagicMock()
         cuda.current_stream.return_value = main
@@ -142,6 +181,9 @@ class TestDynamicDispatch(unittest.TestCase):
             variant=MODELS[model][3], times=range(3), view="view",
             prefix=lambda t, slot, native: (prefix, features[t]),
             finish=lambda heads: heads[0], project=lambda state, view: (state, view))
+        if arm == "F":
+            self.check_static_calls(renderer, adapter, profile, dnerf, calls, features)
+            return
         engine = renderer.Renderer(adapter, "G")
         g = dynamic_config(model, profile, dnerf=dnerf)
         self.assertEqual(engine.g, g)
@@ -171,6 +213,63 @@ class TestDynamicDispatch(unittest.TestCase):
         self.assertEqual(leaf.call_count, 4)
         self.assertEqual(launch.call_count, 2)
 
+    def check_static_calls(self, renderer, adapter, profile, dnerf, calls, features):
+        width, height, rows = (800, 800, 9499) if dnerf else (1352, 1014, 158431)
+        adapter.width, adapter.height = width, height
+        adapter.meta.update(model="ed3dgs", width=width, height=height, gaussians=rows)
+        f = ed3dgs_static_config(profile, dnerf)
+        engine = renderer.Renderer(adapter, "F")
+        self.assertEqual(set(calls), {RASTER, f["variant"], f["solo"]})
+        self.assertIsNone(engine.g)
+        n = 3 if dnerf else 5
+        calls[f["solo"]].forward.return_value = ["state0"] * n
+        launch = calls[f["variant"]].forward
+        sizes = static_tile_counts(adapter.meta)
+        self.assertEqual(sizes, [2500,149] if dnerf else [5440,2476])
+        visits = MagicMock()
+        visits.numel.return_value = sum(sizes)
+        visits.__eq__.return_value = MagicMock()
+        valid = visits.__eq__.return_value.all.return_value.item
+        valid.return_value = True
+        seq = [0,1,2]
+        for debug in (True, False):
+            launch.reset_mock()
+            launch.side_effect = [[MagicMock(), None, None]+[f"state{i}"]*n+[None, visits]
+                                  for i in (1,2)]
+            outputs = list(engine.sequence("F", seq, verify_tiles=debug))
+            self.assertEqual([o.residuals for o in outputs], [(f"state{i}",)*n for i in seq])
+            self.assertEqual([o.view for o in outputs], adapter.views if dnerf else ["view"]*3)
+            self.assertEqual(engine.trace["counts"]["static_calls"], 2)
+            self.assertEqual(launch.call_count, 2)
+            for i, call in enumerate(launch.call_args_list):
+                self.assertEqual(call.args, (f"state{i}", features[i+1], width, height))
+                self.assertEqual(call.kwargs, dict(f["launch"], verify_counts=debug))
+            trace_check(adapter.meta, "F", seq, engine.trace, verification=debug)
+            with self.assertRaises(ValueError):
+                trace_check(adapter.meta, "F", seq, engine.trace, verification=not debug)
+            if debug:
+                self.assertEqual(engine.trace["tile_visits"], [sizes, sizes])
+                engine.trace["tile_visits"][0][0] -= 1
+                with self.assertRaises(ValueError):
+                    trace_check(adapter.meta, "F", seq, engine.trace, verification=True)
+        self.assertEqual(valid.call_count, 2)
+        self.assertEqual(calls[f["solo"]].forward.call_count, 2)
+        calls[RASTER].raster_forward.assert_called_with("state2", width, height)
+        log = deepcopy(engine.trace)
+        log["ops"][5][2] = dynamic_config("ed3dgs", profile, dnerf=dnerf)["variant"]
+        with self.assertRaises(ValueError):
+            validate_trace("ed3dgs", "F", seq, log)
+        valid.return_value = False
+        launch.side_effect = [[MagicMock(), None, None]+["state1"]*n+[None, visits]]
+        with self.assertRaisesRegex(ValueError, "tile missing"):
+            list(engine.sequence("F", [0,1], verify_tiles=True))
+
+        combined = renderer.Renderer(adapter, "CFG")
+        self.assertEqual(combined.f, f)
+        self.assertEqual(combined.g["profile"], profile)
+        self.assertIsNot(combined.static, combined.persistent)
+        list(combined.pose_reference("F", [0,1], lambda i: i))
+
 
 class TestFig3(unittest.TestCase):
     def test_benchmark_rounds_without_cli(self):
@@ -197,11 +296,12 @@ class TestFig3(unittest.TestCase):
     def test_group_contract(self):
         self.assertEqual(groups("4dgs"), "ABCDEFG")
         self.assertEqual(groups("4dgs", pose=True), "CEFG")
-        for model in ("ed3dgs", "d3dgs"):
-            self.assertEqual(groups(model), "ABCDEG")
-            self.assertEqual(groups(model, pose=True), "CEG")
-            with self.assertRaises(ValueError):
-                groups(model, "F")
+        self.assertEqual(groups("ed3dgs"), "ABCDEFG")
+        self.assertEqual(groups("ed3dgs", pose=True), "CEFG")
+        self.assertEqual(groups("d3dgs"), "ABCDEG")
+        self.assertEqual(groups("d3dgs", pose=True), "CEG")
+        with self.assertRaises(ValueError):
+            groups("d3dgs", "F")
         for bad in ("", "AA", "H"):
             with self.assertRaises(ValueError):
                 groups("4dgs", bad)

@@ -455,6 +455,15 @@ ED3DGS_COLOC_VARIANTS = {
     },
 }
 
+# These fixed-grid Fig. 3 variants use a per-tile verification vector.
+# Keep them out of the persistent-only operator benchmark's mode sweep.
+ED3DGS_STATIC_VARIANTS = {
+    f"ed3dgs_coloc_v8_static_r4_b32_m64_fp16_c{c}": {
+        **ED3DGS_COLOC_VARIANTS[f"ed3dgs_coloc_v8_r4_b32_m64_fp16_c{c}"],
+        "static": True,
+    } for c in (5, 6)
+}
+
 D3DGS_COLOC_VARIANTS = {
     "d3dgs_coloc_v8_r4_b32_m64_d8c_c3": {
         "model": "d3dgs",
@@ -481,9 +490,9 @@ _COLOC_CACHE = {}
 
 def load_coloc_extension(variant: str, verbose: bool = False):
     """Compile (on first use) and return the PyBind11 module for a multi-model Colocation variant."""
-    all_specs = {**ED3DGS_COLOC_VARIANTS, **D3DGS_COLOC_VARIANTS}
+    all_specs = {**ED3DGS_COLOC_VARIANTS, **ED3DGS_STATIC_VARIANTS, **D3DGS_COLOC_VARIANTS}
     base = variant.removeprefix("dnerf_")
-    if base != variant and base not in ("ed3dgs_fused_v8_dual_m64_fp16_d4_c6",
+    if base != variant and base not in (*ED3DGS_STATIC_VARIANTS,
                                         "ed3dgs_coloc_v8_r4_b32_m64_fp16_c5",
                                         "ed3dgs_coloc_v8_r4_b32_m64_fp16_c6"):
         raise ValueError("Unsupported D-NeRF E-D3DGS kernel")
@@ -525,6 +534,8 @@ def load_coloc_extension(variant: str, verbose: bool = False):
     ]
     if "prec" in spec:
         cuda_flags.append(f"-DGSPLAT_COLOC_BACKBONE_PREC={spec['prec']}")
+    if spec.get("static"):
+        cuda_flags.append("-DGSPLAT_ED3DGS_STATIC")
 
     if variant != base:
         cuda_flags.append("-DGSPLAT_DNERF_GEOMETRY")

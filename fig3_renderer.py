@@ -3,7 +3,8 @@ from dataclasses import dataclass
 
 import torch
 
-from fig3_protocol import NATIVE, RASTER, STATIC, dynamic_config, groups, validate_trace
+from fig3_protocol import (NATIVE, RASTER, STATIC, dynamic_config, ed3dgs_static_config,
+                           groups, static_tile_counts, validate_trace)
 from loader import load_coloc_extension, load_deform_model_extension, load_extension
 
 
@@ -26,16 +27,21 @@ class Renderer:
         self.a = adapter
         self.worker = torch.cuda.Stream()
         self.arms = groups(adapter.model, arms)
-        self.g = None
-        if "G" in arms:
+        dnerf = adapter.meta.get("dataset") == "dnerf"
+        ed_static = adapter.model == "ed3dgs" and "F" in arms
+        if "G" not in arms and g_precision is not None:
+            raise ValueError("G precision requires group G")
+        if "G" in arms or ed_static:
             if g_profile == "auto":
                 sm = torch.cuda.get_device_capability()
                 g_profile = {(8, 7): "orin", (11, 0): "thor"}.get(sm)
                 if g_profile is None:
                     raise ValueError(f"Unknown device {sm}. Select --g-profile explicitly.")
-            self.g = dynamic_config(adapter.model, g_profile, g_precision, adapter.meta.get("dataset") == "dnerf")
-        elif g_precision is not None or g_profile != "auto":
-            raise ValueError("G settings require group G")
+        elif g_profile != "auto":
+            raise ValueError("Device preset requires G or E-D3DGS F")
+        self.g = dynamic_config(adapter.model, g_profile, g_precision, dnerf) if "G" in arms else None
+        self.f = ed3dgs_static_config(g_profile, dnerf) if ed_static else None
+        self.solo_variant = ("dnerf_" if dnerf and adapter.model == "ed3dgs" else "") + adapter.variant
         uses_v8_pixels = any(k in "CDEFG" for k in arms)
         precision = ("FP32 backbone, FP16 packed heads" if adapter.model == "4dgs"
                      else "v8 mixed FP16/FP32")
@@ -43,7 +49,7 @@ class Renderer:
             precision = "G: FP16 backbone and packed heads. Other v8 arms: " + precision
         fusions = {}
         if "F" in arms:
-            fusions["F"] = STATIC
+            fusions["F"] = self.f["variant"] if self.f else STATIC
         if self.g:
             fusions["G"] = self.g["variant"]
         adapter.meta["pipeline"] = dict(
@@ -53,14 +59,16 @@ class Renderer:
             candidate_aware="F" in arms, deform_precision=precision,
             graph_scope="HexPlane only" if adapter.model == "4dgs" else "none",
             dynamic_scheduler=self.g is not None, dynamic=self.g, fallback_policy="abort")
+        if self.f:
+            adapter.meta["pipeline"]["static"] = self.f
         self.w, self.h = adapter.width, adapter.height
         load = load_extension if adapter.model == "4dgs" else load_deform_model_extension
         if any(k in "BCDEF" for k in arms):
-            self.mlp = load(adapter.variant)
+            self.mlp = load(self.solo_variant)
         if uses_v8_pixels:
             self.pixels = load_extension(RASTER)
         if "F" in arms:
-            self.static = load_extension(STATIC)
+            self.static = load_coloc_extension(self.f["variant"]) if self.f else load_extension(STATIC)
         if self.g:
             self.g_mlp = load(self.g["solo"])
             fused = load_extension if adapter.model == "4dgs" else load_coloc_extension
@@ -90,23 +98,34 @@ class Renderer:
             yield Output(t, image[0, ..., :3].permute(2, 0, 1),
                          image[0, ..., 3].unsqueeze(0), view, heads, None)
 
-    def sequence(self, arm, indices, inject=None, *, check=True):
+    def sequence(self, arm, indices, inject=None, *, check=True, verify_tiles=False):
         if self.active or arm not in self.arms or len(arm) != 1 or torch.is_grad_enabled():
             raise RuntimeError("Expected a supported, non-reentrant inference sequence")
         indices = list(indices)
         if not indices or not all(0 <= i < len(self.a.times) for i in indices):
             raise ValueError("Missing or invalid time indices")
+        if verify_tiles and (not check or arm != "F" or not self.f):
+            raise ValueError("Tile verification is only available for untimed E-D3DGS F")
         main = torch.cuda.current_stream()
         worker = self.worker
         self.trace = dict(ops=[], pairs=[], output_indices=[], fallbacks=[],
                           streams=[current(), worker.cuda_stream])
         if arm == "G":
             self.trace["dynamic"] = self.g
+        elif arm == "F" and self.f:
+            self.trace["static"] = self.f
+            if verify_tiles:
+                self.trace["static"] = ed3dgs_static_config(
+                    self.f["profile"], self.a.meta["dataset"] == "dnerf", verify_tiles=True)
+                self.trace["tile_visits"] = []
+        elif arm in "BCDE" and self.a.model == "ed3dgs" and self.a.meta.get("dataset") == "dnerf":
+            self.trace["geometry"] = True
         self.active = True
         try:
             yield from self._run(arm, indices, main, worker, inject)
             if check:
-                self.trace["counts"] = validate_trace(self.a.model, arm, indices, self.trace)
+                self.trace["counts"] = validate_trace(self.a.model, arm, indices, self.trace,
+                                                      verify_tiles=verify_tiles)
         finally:
             main.wait_stream(worker)
             self.active = False
@@ -128,7 +147,7 @@ class Renderer:
                 hit(i, "torch.fp32")
             else:
                 result = self.solo(arm, x)
-                hit(i, self.g["solo"] if arm == "G" else a.variant)
+                hit(i, self.g["solo"] if arm == "G" else self.solo_variant)
             return tuple(result)
 
         def raster(i, r):
@@ -173,7 +192,17 @@ class Renderer:
             hit(i, "project.sort")
             if pair and arm in "FG":
                 main.wait_stream(worker)
-                if arm == "F":
+                if arm == "F" and self.f:
+                    config = self.trace["static"]
+                    out = self.static.forward(r, x, self.w, self.h, **config["launch"])
+                    hit(i, config["variant"])
+                    if config["launch"]["verify_counts"]:
+                        sizes = static_tile_counts(a.meta)
+                        visits = out[-1]
+                        if visits.numel() != sum(sizes) or not (visits == 1).all().item():
+                            raise ValueError(f"Pair {i}: static tile missing or executed more than once")
+                        self.trace["tile_visits"].append(sizes)
+                elif arm == "F":
                     out = self.static.forward(r, x, self.w, self.h, 0, 2, False, True)
                     hit(i, STATIC)
                 else:

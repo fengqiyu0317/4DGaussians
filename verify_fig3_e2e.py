@@ -62,7 +62,8 @@ def verify(renderer, arms, indices):
     checks = {}
     for arm in arms:
         rows = []
-        for i, got in enumerate(renderer.sequence(arm, indices)):
+        verify_tiles = arm == "F" and a.model == "ed3dgs"
+        for i, got in enumerate(renderer.sequence(arm, indices, verify_tiles=verify_tiles)):
             frame = indices[i]
             view = a.views[frame] if a.geometry else a.view
             if got.frame != frame or not torch.equal(got.view, view):

@@ -1,6 +1,8 @@
-// Persistent Colocation CUDA kernels and host launcher for E-D3DGS v8_dual + Raster v8.
+// Static and persistent CUDA launchers for E-D3DGS v8_dual + Raster v8.
 //
 // Structure:
+// - GSPLAT_ED3DGS_STATIC selects Fig. 3 F: one CTA per raster tile, fixed
+//   candidate-aware assignments and one private FP32 slot per deformation tile.
 // - ed3dgs_coloc_fused_kernel: Persistent CTA kernel combining Raster (raster_b32_device.cuh)
 //   and dual-branch E-D3DGS (deform_ed3dgs_device.cuh) with the 3-slot adaptive early-stop
 //   protocol (coloc_persistent_shell.cuh) and strict named-barrier isolation (bar == 3).
@@ -40,6 +42,9 @@
 #include "deform_ed3dgs_device.cuh"
 #include "fusion_contract.cuh"
 #include "raster_b32_device.cuh"
+#ifdef GSPLAT_ED3DGS_STATIC
+#include "static_pairing.cuh"
+#endif
 
 #ifndef GSPLAT_COLOC_RASTER_WARPS
 #define GSPLAT_COLOC_RASTER_WARPS 8
@@ -215,6 +220,50 @@ gsplat_ed3dgs::Ed3dgsDualV8Params prepare_ed3dgs(
     return p;
 }
 
+#ifdef GSPLAT_ED3DGS_STATIC
+extern "C" __global__ __launch_bounds__(kFusedThreads, kMinBlocks)
+void ed3dgs_coloc_static_kernel(
+    const __grid_constant__ gsplat_v8::RasterParamsV8 raster,
+    const __grid_constant__ gsplat_ed3dgs::Ed3dgsDualV8Params deform,
+    unsigned long long* timing,
+    int* visits) {
+    __shared__ gsplat_v8::RasterScratchB32<kRasterBatchSize> raster_scratch;
+    __shared__ gsplat_v8::DeformScratchV8<kTileRows, kTileRows> deform_scratch;
+    __shared__ gsplat_v8::StaticDeformTasks tasks;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int block = static_cast<int>(blockIdx.x);
+    const int raster_tiles = static_cast<int>(gridDim.x);
+    const int deform_tiles = (deform.rows + kTileRows - 1) / kTileRows;
+
+    if (tid < kRasterThreads) {
+        if (timing && tid == 0) timing[block * 4] = clock64();
+        gsplat_v8::raster_tile_device<kRasterWarps, kRasterBatchSize>(
+            raster, raster_scratch, block, tid);
+        if (timing && tid == 0) timing[block * 4 + 1] = clock64();
+        if (visits && tid == 0) atomicAdd(visits + block, 1);
+        return;
+    }
+
+    const int d_tid = tid - kRasterThreads;
+    using DeformSync =
+        gsplat_v8::NamedBarrierSync<gsplat_v8::kDeformBarId, kDeformThreads>;
+    if (d_tid == 0) {
+        tasks = gsplat_v8::static_deform_tasks(raster, deform_tiles, block);
+    }
+    DeformSync{}.sync();
+    const bool active = tasks.first < deform_tiles;
+    if (timing && d_tid == 0) timing[block * 4 + 2] = active ? clock64() : 0ULL;
+    for (int tile = tasks.first; tile < deform_tiles; tile = tasks.next(tile, raster_tiles)) {
+        // The second index selects the coarse/fine workspace. The winning
+        // raster CTA may have a much larger index than the last deform tile.
+        gsplat_ed3dgs::ed3dgs_dual_v8_tile_device<
+            kTileRows, kBackbonePrec, kDeformWarps, kDeformCoopMode>(
+            deform, deform_scratch, tile, tile, d_tid, DeformSync{});
+        if (visits && d_tid == 0) atomicAdd(visits + raster_tiles + tile, 1);
+    }
+    if (timing && d_tid == 0) timing[block * 4 + 3] = active ? clock64() : 0ULL;
+}
+#else
 extern "C" __global__ __launch_bounds__(kFusedThreads, kMinBlocks)
 void ed3dgs_coloc_fused_kernel(
     const __grid_constant__ gsplat_v8::RasterParamsV8 raster,
@@ -294,6 +343,8 @@ void ed3dgs_coloc_fused_kernel(
     }
 }
 
+#endif
+
 extern "C" __global__ __launch_bounds__(kDeformThreads, kDeformSoloMinBlocks)
 void ed3dgs_coloc_solo_deform_kernel(
     const __grid_constant__ gsplat_ed3dgs::Ed3dgsDualV8Params deform,
@@ -350,6 +401,7 @@ void ed3dgs_coloc_solo_raster_static_kernel(
     }
 }
 
+#ifndef GSPLAT_ED3DGS_STATIC
 struct DefaultGridCounts {
     int fused_p;
     int deform_p;
@@ -378,6 +430,8 @@ DefaultGridCounts get_default_grid_counts(c10::Device device) {
     }
     return it->second;
 }
+
+#endif
 
 gsplat_coloc::PerDeviceColocWorkspace& coloc_workspace() {
     static gsplat_coloc::PerDeviceColocWorkspace ws;
@@ -431,15 +485,25 @@ std::vector<Tensor> ed3dgs_coloc_v8_forward(
     const auto rp = prepare_raster(raster, width, height, fill_r, out);
     auto dp = prepare_ed3dgs(deform, device, fill_d, out);
 
+#ifdef GSPLAT_ED3DGS_STATIC
+    TORCH_CHECK(blocks == 0 && mode == 2 && early_stop_mode == 0 && min_stop_tiles == 0,
+                "Static E-D3DGS requires mode=2, blocks=0 and no early stop");
+    const int p_fused = rp.tile_width * rp.tile_height;
+    const int deform_tiles = (dp.rows + kTileRows - 1) / kTileRows;
+    // The static debug ABI reports every tile, including idle-pair raster CTAs.
+    const int count_entries = p_fused + deform_tiles;
+#else
     const auto defaults = get_default_grid_counts(device);
     const int p_fused = (blocks > 0) ? static_cast<int>(blocks) : defaults.fused_p;
     const int p_deform = (mode == 5 && blocks > 0) ? static_cast<int>(blocks) : defaults.deform_p;
     const int p_raster = defaults.raster_p;
+    const int count_entries = 2;
+#endif
 
     const auto options = raster[0].options();
     Tensor timing_t = torch::empty({profile ? p_fused : 0, 4}, options.dtype(at::kLong));
     Tensor done_t = verify_counts
-        ? torch::zeros({2}, options.dtype(at::kInt))
+        ? torch::zeros({count_entries}, options.dtype(at::kInt))
         : torch::empty({0}, options.dtype(at::kInt));
     out.push_back(timing_t);
     out.push_back(done_t);
@@ -449,6 +513,13 @@ std::vector<Tensor> ed3dgs_coloc_v8_forward(
         profile ? reinterpret_cast<unsigned long long*>(timing_t.data_ptr<int64_t>()) : nullptr;
 
     auto& ws = coloc_workspace();
+#ifdef GSPLAT_ED3DGS_STATIC
+    dp.cta_scratch = ws.get_cta_scratch(
+        device, stream, deform_tiles, deform_tiles, kTileRows,
+        gsplat_v8::kDeformDualScratchStride);
+    ed3dgs_coloc_static_kernel<<<p_fused, kFusedThreads, 0, stream>>>(
+        rp, dp, timing_ptr, done_ptr);
+#else
     const int initial_hwm = std::max(defaults.fused_p, defaults.deform_p);
     const int req_ctas = std::max(p_fused, p_deform);
 
@@ -489,13 +560,18 @@ std::vector<Tensor> ed3dgs_coloc_v8_forward(
                 dp, &ctrl[gsplat_coloc::kCtrlDeformCursor], done_ptr ? &done_ptr[1] : nullptr);
         }
     }
+#endif
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
 }
 
 std::vector<int64_t> ed3dgs_coloc_v8_resources() {
     return query_kernel_resources(
+#ifdef GSPLAT_ED3DGS_STATIC
+        reinterpret_cast<const void*>(ed3dgs_coloc_static_kernel), kFusedThreads);
+#else
         reinterpret_cast<const void*>(ed3dgs_coloc_fused_kernel), kFusedThreads);
+#endif
 }
 
 std::vector<std::vector<int64_t>> ed3dgs_coloc_v8_standalone_resources() {

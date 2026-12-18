@@ -41,6 +41,7 @@
 #include "deform_mlp_v8_device.cuh"
 #include "fusion_contract.cuh"
 #include "raster_b32_device.cuh"
+#include "static_pairing.cuh"
 
 #ifndef GSPLAT_V8_DEFORM_TILE_ROWS
 #define GSPLAT_V8_DEFORM_TILE_ROWS 32
@@ -253,40 +254,8 @@ static gsplat_v8::DeformMlpV8Params prepare_deform_v8(
     return p;
 }
 
-#if GSPLAT_V8_MODE_FUSED && (GSPLAT_V8_FUSED_SCHED_MODE == 0)
-
-__device__ __forceinline__ int tile_candidates_v8(
-    const gsplat_v8::RasterParamsV8& p, int tile) {
-    const int tiles = p.tile_width * p.tile_height;
-    return (tile == tiles - 1 ? p.intersections : p.offsets[tile + 1]) - p.offsets[tile];
-}
-
-// Partition [0, tiles) into `groups` disjoint contiguous intervals (0 < groups < tiles)
-// and return the interval index in [0, groups) if `block` has the highest Gaussian
-// candidate count in its interval (strict-greater tie-break), else -1.
-__device__ __forceinline__ int candidate_group_rank_v8(
-    const gsplat_v8::RasterParamsV8& p, int groups, int block) {
-    const int tiles = p.tile_width * p.tile_height;
-    if (groups <= 0 || groups >= tiles || block < 0 || block >= tiles) {
-        return -1;
-    }
-    const long long group =
-        ((static_cast<long long>(block) + 1) * groups - 1) / tiles;
-    const int begin = static_cast<int>((group * tiles) / groups);
-    const int end = static_cast<int>(((group + 1) * tiles) / groups);
-    int best = begin;
-    int best_count = tile_candidates_v8(p, begin);
-    for (int t = begin + 1; t < end; ++t) {
-        const int count = tile_candidates_v8(p, t);
-        if (count > best_count) {
-            best = t;
-            best_count = count;
-        }
-    }
-    return best == block ? static_cast<int>(group) : -1;
-}
-
-#endif  // GSPLAT_V8_MODE_FUSED && (GSPLAT_V8_FUSED_SCHED_MODE == 0)
+using gsplat_v8::candidate_group_rank_v8;
+using gsplat_v8::tile_candidates_v8;
 
 #if GSPLAT_V8_MODE_FUSED && (GSPLAT_V8_FUSED_SCHED_MODE == 1)
 

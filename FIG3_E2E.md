@@ -25,7 +25,7 @@ E allows concurrency. Use a CUDA timeline to measure actual overlap.
 | Model | Steps | Gaussians | Time | Supported groups | Pose groups |
 | --- | ---: | ---: | --- | --- | --- |
 | 4dgs | 14000 | 111525 | i / 300 | ABCDEFG | CEFG |
-| ed3dgs | 80000 | 158431 | i / 300 | ABCDEG | CEG |
+| ed3dgs | 80000 | 158431 | i / 300 | ABCDEFG | CEFG |
 | d3dgs | 40000 | 1663300 | i / 299 | ABCDEG | CEG |
 
 The standalone renderer uses its own two-slot HexPlane CUDA Graph with live
@@ -43,8 +43,43 @@ E-D3DGS uses the trained time offset, coarse/fine interpolation and
 `d3dgs_fused_v8_m64_d8c` with a non-Blender, non-6DoF network. The 63
 spatial and 21 temporal features are encoded per frame, with padding before
 the skip vector. Both models use mixed arithmetic in B–E and the same v8
-raster as 4DGS. Both lack a static fusion kernel. Asking for F raises an
-error. G is an explicit additional group.
+raster as 4DGS. Deformable 3DGS still rejects F.
+
+## E-D3DGS static fusion
+
+The merged v8 rasterizer includes the ellipse culling guard from `fd9d242`.
+To reproduce the original E-D3DGS F runs with the raster math from
+`4db8de6`, use commit `b6713de`.
+
+Select `--model ed3dgs --groups F` in the end-to-end CLI. F works independently
+of G. Both use the same device selection (`--g-profile auto|orin|thor`).
+There is one F schedule. It uses `ed3dgs_coloc_v8_static_r4_b32_m64_fp16_c5`
+on Orin and the `c6` specialization on Thor. The suffix is a launch bound.
+Both use 4 raster warps and 4 deformation warps per block, batch 32,
+64 Gaussians per deformation tile and the same dual-branch arithmetic as G.
+
+Each 16×16 raster tile owns one CTA. With fewer deformation tiles, divide
+the raster tiles into one contiguous interval per deformation tile. The
+earliest raster tile with the highest candidate count in each interval
+also processes that deformation tile. With between one and two deformation
+tiles per raster tile, pair the first pass one-to-one and distribute the
+extra tiles by the same rule. Equal counts and larger ratios use grid stride.
+Coarse and fine share an FP32 workspace indexed by deformation tile. Its
+high-water allocation per device is 16 KiB per tile. Serialize calls on the
+render stream. No work queue, early stop or tail launch is needed.
+
+The preset uses `blocks=0`, `mode=2`, both early-stop arguments zero and
+profiling off. During untimed verification only, `verify_counts=True` returns
+one counter per tile in `out[-1]`, raster first. Each counter must equal one.
+The trace records the verified tile counts per pair. Timed calls disable
+the counters. The first deformation and final raster use standalone kernels.
+
+For D-NeRF, add `--dataset dnerf --scene <scene> --gaussians <count>` and
+provide the model's test camera JSON and iteration 30000 checkpoint.
+The `dnerf_` variants output three geometry heads. The base cloud supplies
+opacity and SH. There are 20 test views, 19 pairs and 20 outputs. N3DV
+uses five activated heads, 49 pairs and 50 outputs in throughput runs.
+The G-only manifest runner and the operator-level group names are unchanged.
 
 ## G presets
 
@@ -101,7 +136,7 @@ python3 bench_pose_latency.py "${common[@]}" --check-only --out "$RUN/pose-check
 ```
 
 These commands do no performance timing. Choose fresh output paths on each
-run. Use `--groups DEFG` for 4DGS scheduling, `--groups DEG` across all
+run. Use `--groups DEFG` for 4DGS or E-D3DGS scheduling, `--groups DEG` across all
 models, or `--groups G` alone. Pose checks accept `--groups CEG` for all
 models. G is included by default. Each verification
 recomputes serial inputs at the intended time. It compares all deformation
@@ -136,11 +171,12 @@ python3 summarize_fig3_e2e.py "$RUN/pose.json" \
 
 Throughput includes a mandatory untimed validation and at least one warmup
 sequence per group. Each of six rounds rotates the first group and times
-cam00 frames 0–49. Each interval uses a device sync at both boundaries and
+cam00 frames 0–49 for N3DV or test frames 0–19 for D-NeRF.
+Each interval uses a device sync at both boundaries and
 a monotonic host clock. It includes all per-frame GPU preparation, state
 updates, projection, sorting, both main operators, stream joins, RGB+D
 materialization and host dispatch logging. Static weight packing, JIT,
-validation, display and file I/O stay outside. Divide each interval by 50,
+validation, display and file I/O stay outside. Divide by the frame count,
 then take the median of six intervals. FPS = 1000 / median ms. Saved ms =
 parent minus child and step speedup = parent / child. The CSV follows the
 throughput sheet column order. With seven groups, six rotations give six
