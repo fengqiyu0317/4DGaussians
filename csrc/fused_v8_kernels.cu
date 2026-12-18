@@ -222,8 +222,8 @@ static gsplat_v8::DeformMlpV8Params prepare_deform_v8(
     const int64_t rows = d[0].size(0);
     TORCH_CHECK(rows <= INT_MAX - kTileRows, "row count exceeds int32 ABI");
 
-    check_tensor(d[0], at::kFloat, device, {rows, 32}, "features");
-    check_tensor(d[1], at::kFloat, device, {32, 128}, "backbone_weight");
+    check_tensor(d[0], at::kFloat, device, {rows, gsplat_v8::kDeformInput}, "features");
+    check_tensor(d[1], at::kFloat, device, {gsplat_v8::kDeformInput, 128}, "backbone_weight");
     check_tensor(d[2], at::kFloat, device, {128}, "backbone_bias");
     check_tensor(d[3], at::kHalf, device, {5, 128, 128}, "first_weights");
     check_tensor(d[4], at::kFloat, device, {5, 128}, "first_biases");
@@ -231,7 +231,9 @@ static gsplat_v8::DeformMlpV8Params prepare_deform_v8(
     check_tensor(d[6], at::kFloat, device, {59}, "tail_biases");
 
     const size_t base_idx = out_append.size();
-    for (int width : {3, 3, 4, 1, 48}) {
+    constexpr int widths[] = {3, 3, 4, 1, 48};
+    for (int i = 0; i < gsplat_v8::kActiveHeads; ++i) {
+        const int width = widths[i];
         out_append.push_back(torch::empty({rows, width}, d[0].options()));
     }
 
@@ -245,7 +247,7 @@ static gsplat_v8::DeformMlpV8Params prepare_deform_v8(
     p.packed_tail_weights = reinterpret_cast<const half*>(d[5].data_ptr());
     p.tail_biases = d[6].data_ptr<float>();
     p.rows = static_cast<int>(rows);
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < gsplat_v8::kActiveHeads; ++i) {
         p.outputs[i] = out_append[base_idx + i].data_ptr<float>();
     }
     return p;
@@ -682,9 +684,9 @@ std::vector<Tensor> gsplat_v8_mixed_forward(
 #if GSPLAT_V8_FUSED_SCHED_MODE == 0
         gsplat_v8_fused_static_kernel<<<physical, kFusedThreads, 0, stream>>>(
             rp, dp, static_cast<int>(mode),
-            profile ? reinterpret_cast<unsigned long long*>(out[8].data_ptr<int64_t>()) : nullptr,
+            profile ? reinterpret_cast<unsigned long long*>(out[out.size() - 2].data_ptr<int64_t>()) : nullptr,
             candidate_aware,
-            profile ? out[9].data_ptr<int>() : nullptr);
+            profile ? out.back().data_ptr<int>() : nullptr);
 #else
         (void)candidate_aware;
         int* cursors = get_persistent_cursors(device);
@@ -695,8 +697,8 @@ std::vector<Tensor> gsplat_v8_mixed_forward(
             cursors,
             cursors + kPersistentCursorStride,
             static_cast<int>(mode),
-            profile ? reinterpret_cast<unsigned long long*>(out[8].data_ptr<int64_t>()) : nullptr,
-            profile ? out[9].data_ptr<int>() : nullptr);
+            profile ? reinterpret_cast<unsigned long long*>(out[out.size() - 2].data_ptr<int64_t>()) : nullptr,
+            profile ? out.back().data_ptr<int>() : nullptr);
 #endif
     } else {
         TORCH_CHECK(!profile, "subgroup profiling requires a mixed-envelope mode (0/1/2)");

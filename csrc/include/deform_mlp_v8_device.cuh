@@ -31,7 +31,18 @@
 namespace gsplat_v8 {
 
 constexpr int kDeformMicroRows = 16;
+// Only D-NeRF 4DGS has two 32-channel planes. E-D3DGS keeps its 32-D embedding.
+// We pad the 64-wide hidden dimension to the existing 128-wide MMA layout.
+#ifdef GSPLAT_DNERF_4D
+constexpr int kDeformInput = 64;
+#else
 constexpr int kDeformInput = 32;
+#endif
+#ifdef GSPLAT_DNERF_GEOMETRY
+constexpr int kActiveHeads = 3;
+#else
+constexpr int kActiveHeads = 5;
+#endif
 constexpr int kDeformWidth = 128;
 constexpr int kDeformHeads = 5;
 constexpr int kDeformThreads = 128;
@@ -780,7 +791,7 @@ __device__ __forceinline__ void deform_mlp_v8_tile_device(
     // Head pass: process each head across ChunkRows slices, reusing s.stage.hidden and
     // keeping per-head weights resident in L1 across slices.
 #pragma unroll 1
-    for (int head = 0; head < kDeformHeads; ++head) {
+    for (int head = 0; head < kActiveHeads; ++head) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if constexpr (ChunkRows == TileRows) {
             deform_head_linear_relu_reused_v8<ChunkRows, DeformWarps, CoopMode>(

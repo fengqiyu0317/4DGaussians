@@ -516,7 +516,7 @@ __device__ __forceinline__ void ed3dgs_dual_v8_tile_device(
         worker_sync.sync();
 
 #pragma unroll 1
-        for (int head = 0; head < kHeads; ++head) {
+        for (int head = 0; head < gsplat_v8::kActiveHeads; ++head) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             gsplat_v8::deform_head_linear_relu_reused_v8<TileRows, DeformWarps, CoopMode>(
                 p.first_weights, p.first_biases, s.activated, s.stage.hidden, head, tid);
@@ -556,7 +556,7 @@ __device__ __forceinline__ void ed3dgs_dual_v8_tile_device(
         const float* fine_tail_b = p.tail_biases + 59;
 
 #pragma unroll 1
-        for (int head = 0; head < kHeads; ++head) {
+        for (int head = 0; head < gsplat_v8::kActiveHeads; ++head) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             gsplat_v8::deform_head_linear_relu_reused_v8<TileRows, DeformWarps, CoopMode>(
                 fine_first_w, fine_first_b, s.activated, s.stage.hidden, head, tid);
